@@ -22,7 +22,8 @@ from .constants import (
     SYSTEM_PROMPT_WITH_TRANSLATION,
 )
 from .engine import BinaryAnswers, PredictionSet, QueryEngine
-from .engine.engine import _COMPARED_WHEN_SET, _external_stacklevel
+from .engine.engine import _external_stacklevel
+from .options import Options
 from .translation import IdentityTranslator, QueryTranslator
 
 
@@ -55,7 +56,7 @@ class SemanticStateEstimator:
             :meth:`PredictionSet.to_state`). Applies only to binary answer
             spaces.
         scoring: ``"logprobs"`` or ``"text_match"``.
-        batch_size / vlm_kwargs / inference_kwargs: Forwarded to
+        batch_size / options / vlm_kwargs / inference_kwargs: Forwarded to
             :class:`QueryEngine`.
         true_tokens / false_tokens / null_tokens: Convenience overrides
             building the default binary answer space; ignored when
@@ -75,6 +76,7 @@ class SemanticStateEstimator:
         confidence: float = 0.5,
         scoring: str = "logprobs",
         batch_size: int = 8,
+        options: "Options | None" = None,
         vlm_kwargs: "dict | None" = None,
         inference_kwargs: "dict | None" = None,
         true_tokens: "list[str] | None" = None,
@@ -120,6 +122,7 @@ class SemanticStateEstimator:
             system_prompt=system_prompt,
             prompt_template=prompt_template or "{query}",
             batch_size=batch_size,
+            options=options,
             inference_kwargs=inference_kwargs,
             vlm_kwargs=vlm_kwargs,
         )
@@ -234,6 +237,7 @@ class SemanticStateEstimator:
         predicates: "Sequence[str] | None" = None,
         calibrator=None,
         keep_raw: bool = False,
+        options: "Options | None" = None,
         inference_kwargs: "dict | None" = None,
         allow_calibrator_policy_mismatch: bool = False,
     ) -> PredictionSet:
@@ -245,7 +249,7 @@ class SemanticStateEstimator:
         """
         if calibrator is not None:
             self._check_calibrator_compat(
-                calibrator, inference_kwargs, allow_calibrator_policy_mismatch
+                calibrator, inference_kwargs, options, allow_calibrator_policy_mismatch
             )
         selected = self._select(predicates)
         queries = [self.queries[p] for p in selected]
@@ -255,6 +259,7 @@ class SemanticStateEstimator:
             images,
             list(dict.fromkeys(queries)),
             keep_raw=keep_raw,
+            options=options,
             inference_kwargs=inference_kwargs,
         )
         results = PredictionSet(
@@ -282,7 +287,7 @@ class SemanticStateEstimator:
         return self.estimate(images).to_state(confidence=threshold)
 
     def _check_calibrator_compat(
-        self, calibrator, inference_kwargs=None, allow_policy_mismatch=False
+        self, calibrator, inference_kwargs=None, options=None, allow_policy_mismatch=False
     ) -> None:
         """Refuse calibrators whose recorded provenance contradicts this estimator.
 
@@ -317,9 +322,8 @@ class SemanticStateEstimator:
         recorded = meta.get("generation_policy")
         if not recorded:
             return
-        current = self.engine.generation_policy(inference_kwargs)
-        # Fields added to the policy later are not compared, so older calibrators still apply.
-        keys = sorted(set(recorded) | {k for k in _COMPARED_WHEN_SET if k in current})
+        current = self.engine.generation_policy(inference_kwargs, options)
+        keys = sorted(set(recorded) | set(current))
         details = "; ".join(
             f"{k}: fitted {recorded.get(k)!r}, now {current.get(k)!r}"
             for k in keys if recorded.get(k) != current.get(k)

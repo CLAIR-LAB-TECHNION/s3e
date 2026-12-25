@@ -9,16 +9,18 @@ standardizes their return values.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from PIL.Image import Image
 
+from ..options import Options
+
 #: Reply length, in new tokens, of a text-mode query that sets none, on the
 #: local backends (:class:`~s3e.backends.HuggingFaceVLM`,
 #: :class:`~s3e.backends.VLLMBackend`). It replaces the frameworks' own
-#: defaults (20 for transformers, 16 for vLLM). A thinking model's reasoning
-#: has its own budget, ``max_thinking_tokens``.
+#: defaults (20 for transformers, 16 for vLLM). Reasoning has its own budget,
+#: :attr:`Reasoning.budget <s3e.options.Reasoning.budget>`.
 DEFAULT_MAX_REPLY_TOKENS = 256
 
 
@@ -53,22 +55,35 @@ class VLMOutput:
             when the query did not request interest tokens. A ``False``
             here means the model answered outside the expected token set,
             so the reported masses cover almost none of the distribution.
-        reasoning: The text of the model's thinking block, which backends
-            close or let the model generate before reading the answer (see
-            :mod:`s3e.backends.utils.thinking`). ``""`` when the backend
-            closed the block without reasoning, ``None`` when it had no block
-            to handle (including the empty block a chat template renders when
-            its switch turns thinking off).
-        thinking_truncated: Whether the reasoning ran out of the backend's
-            ``max_thinking_tokens`` budget, so the backend closed the block
-            for the model. ``None`` when the model did not reason first.
+        reasoning: What the model wrote before its answer, ``""`` when a
+            backend ended reasoning the model started unasked, and ``None``
+            when there was none or an API does not return it.
+        reasoning_truncated: Whether the reasoning ran out of its budget, so
+            the backend ended it. ``None`` when the model did not reason.
+        reasoning_tokens: How many tokens an API says it spent on reasoning,
+            ``None`` when it does not say.
     """
 
     token_probs: dict[str, float] | None = field(default_factory=dict)
     text: str | None = None
     argmax_in_interest: bool | None = None
     reasoning: str | None = None
-    thinking_truncated: bool | None = None
+    reasoning_truncated: bool | None = None
+    reasoning_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class Plan:
+    """:class:`~s3e.options.Options` as one backend will carry them out.
+
+    Attributes:
+        policy: What was resolved, JSON-serializable. The engine adds it to its
+            generation policy, so whatever changes an answer belongs here.
+        reasons: Whether the model was asked to reason.
+    """
+
+    policy: Mapping = field(default_factory=dict)
+    reasons: bool = False
 
 
 class VLMBackend(ABC):
@@ -85,6 +100,18 @@ class VLMBackend(ABC):
     what the tokens mean), and it lets each backend skip decoding the rest of
     the vocabulary.
     """
+
+    def prepare(self, options: Options) -> "Plan | None":
+        """Resolve ``options`` for this backend's model.
+
+        The engine passes the result to :meth:`query_batch` as ``plan``. Raises
+        a ``ValueError`` for what the model or the backend cannot do. The
+        default supports no options and returns None, and such a backend is
+        never passed a ``plan``.
+        """
+        if options != Options():
+            raise ValueError(f"{type(self).__name__} supports no options; got {options}")
+        return None
 
     @abstractmethod
     def query(
