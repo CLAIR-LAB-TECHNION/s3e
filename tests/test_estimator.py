@@ -13,6 +13,7 @@ import pytest
 from s3e import (
     BinaryAnswers,
     IdentityTranslator,
+    Options,
     PredictionSet,
     PrewrittenTranslator,
     SemanticStateEstimator,
@@ -21,7 +22,7 @@ from s3e import (
 )
 
 from conftest import BLOCKSWORLD_DOMAIN, BLOCKSWORLD_PROBLEM, make_blank_image
-from fakes import FakeVLM
+from fakes import FakeVLM, ReasoningVLM
 
 
 TEMPLATES = {"on": "Is {0} on {1}?", "clear": "Is {0} clear?"}
@@ -725,7 +726,7 @@ class TestCalibratorCompat:
         estimator = make_estimator(inference_kwargs={"temperature": 0.6})
         example = CalibrationExample(images=images, state_dict={"on(a,b)": True})
         meta = CalibrationSet.collect(estimator, [example]).meta
-        policy = {"thinking": False, "max_thinking_tokens": None, "temperature": 0.6}
+        policy = {"temperature": 0.6}
         assert meta["generation_policy"] == policy
         self.make_calibrator(meta).save(tmp_path / "platt.json")
         loaded = PlattCalibrator.load(tmp_path / "platt.json")
@@ -734,26 +735,12 @@ class TestCalibratorCompat:
     @pytest.mark.parametrize(
         "fitted, now, call_kwargs, detail",
         [
-            ({}, {"thinking": True, "max_thinking_tokens": 256}, None,
-             "thinking: fitted False, now True"),
-            ({"thinking": True, "max_thinking_tokens": 256}, {"thinking": False}, None,
-             "thinking: fitted True, now False"),
-            ({"thinking": True, "max_thinking_tokens": 256}, {"max_thinking_tokens": 1024},
-             None, "max_thinking_tokens: fitted 256, now 1024"),
             ({}, {}, {"temperature": 0.7}, "temperature: fitted 0.0, now 0.7"),
             ({}, {}, {"do_sample": True}, "do_sample: fitted None, now True"),
             ({"model_id": "org/a"}, {"model_id": "org/b"}, None,
              "model_id: fitted 'org/a', now 'org/b'"),
-            # A calibrator fitted without a notice has no such field.
-            ({"thinking": True, "max_thinking_tokens": 256},
-             {"thinking_truncation_notice": "CUT"}, None,
-             "thinking_truncation_notice: fitted None, now 'CUT'"),
-            ({"thinking": True, "max_thinking_tokens": 256, "thinking_truncation_notice": "CUT"},
-             {"thinking_truncation_notice": None}, None,
-             "thinking_truncation_notice: fitted 'CUT', now None"),
-            ({"thinking": True, "max_thinking_tokens": 256, "thinking_truncation_notice": "FIRST"},
-             {"thinking_truncation_notice": "SECOND"}, None,
-             "thinking_truncation_notice: fitted 'FIRST', now 'SECOND'"),
+            # Every field of the policy is compared, including one the fitted policy lacks.
+            ({}, {"model_id": "org/b"}, None, "model_id: fitted None, now 'org/b'"),
         ],
     )
     def test_policy_mismatch_refused(self, images, fitted, now, call_kwargs, detail):
@@ -799,17 +786,43 @@ class TestCalibratorCompat:
                 allow_calibrator_policy_mismatch=True,
             )
 
-    @pytest.mark.parametrize(
-        "policy", [None, {"thinking": False, "max_thinking_tokens": None, "temperature": 0.7}]
-    )
-    def test_calibrator_without_a_policy_or_a_later_field_applies(self, images, policy):
-        fake = FakeVLM()
-        fake.model_id = "org/model"
-        estimator = make_estimator(fake, inference_kwargs={"temperature": 0.7})
-        meta = {**estimator.calibration_meta(), "generation_policy": policy}
+    def test_calibrator_without_a_policy_applies(self, images):
+        estimator = make_estimator(inference_kwargs={"temperature": 0.7})
+        meta = {**estimator.calibration_meta(), "generation_policy": None}
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             estimator.estimate(images, calibrator=self.make_calibrator(meta))
+
+    @pytest.mark.parametrize("fitted, now, call_options, detail", [
+        (None, Options("high"), None, "effort: fitted 'off', now 'high'"),
+        (Options("low"), Options("low"), Options("high"), "effort: fitted 'low', now 'high'"),
+        (Options("low"), None, None, "effort: fitted 'low', now 'off'"),
+    ])
+    def test_calibrator_fitted_under_other_options_is_refused(
+        self, images, fitted, now, call_options, detail
+    ):
+        fake = ReasoningVLM()
+        fitted_for = make_estimator(fake, options=fitted)
+        calibrator = self.make_calibrator(fitted_for.calibration_meta())
+        estimator = make_estimator(fake, options=now)
+        with pytest.raises(ValueError, match=re.escape(detail)):
+            estimator.estimate(images, calibrator=calibrator, options=call_options)
+        with pytest.warns(UserWarning, match=re.escape(detail)):
+            estimator.estimate(
+                images, calibrator=calibrator, options=call_options,
+                allow_calibrator_policy_mismatch=True,
+            )
+
+    def test_options_reach_the_engine_and_a_matching_calibrator_applies(self, images):
+        fake = ReasoningVLM()
+        estimator = make_estimator(fake, options=Options("low"))
+        calibrator = self.make_calibrator(estimator.calibration_meta())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            estimator.estimate(images, calibrator=calibrator)
+            estimator.estimate(images, calibrator=calibrator, options=Options("low"))
+        assert estimator.engine.options == Options("low")
+        assert {c["inference_kwargs"]["plan"].policy["effort"] for c in fake.calls} == {"low"}
 
 
 @pytest.mark.slow
