@@ -329,9 +329,13 @@ class TestOpenAIReasoning:
         with pytest.raises(ValueError, match="options=Options"):
             OpenAIVLM("gpt-5").query([], "q", reasoning_effort="low")
 
-    @pytest.mark.parametrize("generate, reasoning, tokens", [(True, "because", 7), (True, None, None), (False, None, None)])
+    @pytest.mark.parametrize("generate, reasoning, tokens", [
+        (True, "because", 7), (True, None, None), (True, "", None), (False, None, None)
+    ])
     @patch("s3e.backends.openai.openai")
-    def test_what_the_api_says_about_reasoning_is_kept(self, mock_openai_module, generate, reasoning, tokens):
+    def test_what_the_api_says_about_reasoning_is_kept(
+        self, mock_openai_module, generate, reasoning, tokens
+    ):
         mock_client = mock_openai_module.OpenAI.return_value
         mock_client.chat.completions.create.return_value = TestOpenAIVLM._make_mock_response(
             [("yes", -1.0)], reasoning, tokens
@@ -339,7 +343,7 @@ class TestOpenAIReasoning:
 
         output = OpenAIVLM("gpt-5").query([], "q", generate=generate)
 
-        assert (output.reasoning, output.reasoning_tokens) == (reasoning, tokens)
+        assert (output.reasoning, output.reasoning_tokens) == (reasoning or None, tokens)
 
     @pytest.mark.parametrize("reasoning, tokens", [("because", None), (None, 7)])
     @patch("s3e.backends.openai.openai")

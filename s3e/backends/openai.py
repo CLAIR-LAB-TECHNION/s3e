@@ -108,7 +108,8 @@ class OpenAIVLM(VLMBackend):
         usage = getattr(response.usage, "completion_tokens_details", None)
         reasoning = dict(
             # Servers such as vLLM return the reasoning (under either name), OpenAI only its length.
-            reasoning=getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None),
+            reasoning=(getattr(message, "reasoning", None)
+                       or getattr(message, "reasoning_content", None) or None),
             reasoning_tokens=getattr(usage, "reasoning_tokens", None),
         )
 
