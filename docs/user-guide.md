@@ -75,7 +75,7 @@ from s3e import Convention, HuggingFaceVLM
 
 vlm = HuggingFaceVLM(model_path, convention=Convention(
     controls={"off": {"cogitation": "skip"}, "on": {"cogitation": "deep"}},  # chat-template variables
-    block=("<think>", "</think>"),
+    block=("<think>\n", "\n</think>\n\n"),  # with the whitespace the model writes around it
 ))
 ```
 

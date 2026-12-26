@@ -310,6 +310,17 @@ class TestPlans:
         backend.templater.chat_template = None
         assert backend.prepare(Options()).variables == {"enable_reasoning": False}
 
+    def test_the_vocabulary_shows_the_tags_a_template_never_writes(self):
+        class WithTags(FakeTokenizer):
+            added_tokens_decoder = {1: "<think>", 2: "</think>", 3: "<|end|>"}
+
+        backend = FakeLocal(t.NO_REASONING, thinker(unasked=True), tokenizer=WithTags())
+        [output] = ask(backend)
+        assert (output.token_probs, output.reasoning) == ({"Yes": 1.0}, "")
+        assert backend.reads[-1] == USER + t.EMPTY_BLOCK
+        [output] = ask(backend, Options("on"))
+        assert (output.token_probs, output.reasoning) == ({"Yes": 1.0}, THOUGHT)
+
     def test_a_template_error_is_shown_as_it_is(self):
         backend = FakeLocal("{{ raise_exception('no pictures') }}", thinker())
         content = [{"type": "image"}, {"type": "text", "text": "Q"}]

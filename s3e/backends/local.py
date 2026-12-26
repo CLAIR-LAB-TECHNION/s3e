@@ -27,6 +27,7 @@ from .utils.conventions import (
     answer_lead,
     discover_controls,
     read_preamble,
+    read_tags,
     read_turn,
 )
 
@@ -174,6 +175,8 @@ class LocalBackend(VLMBackend):
         controls = self._controls
         variables = dict(controls.get(effort, controls.get("on", {}) if effort != "off" else {}))
         turn = read_turn(self._apply_template, variables, known.block)
+        if not turn.close:  # some templates never write the reasoning (InternVL3.5)
+            turn = read_turn(self._apply_template, variables, read_tags(self._tokenizer()))
         if effort != "off" and (turn.reason is None or not turn.close):
             raise ValueError(
                 f"{self.model_id} cannot be asked to reason: its chat template shows no reasoning. If the "

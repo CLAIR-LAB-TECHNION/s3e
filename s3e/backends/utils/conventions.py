@@ -27,7 +27,7 @@ _REASONING, _ANSWER = "s3e-reasoning-marker", "s3e-answer-marker"
 _UNKNOWN = "s3e-unknown-value"
 _ABOUT_REASONING = re.compile(r"think|reason", re.IGNORECASE)
 # A prompt that ends by opening a tag about reasoning, such as ``<think>`` or ``[THINK]``.
-_OPENED = re.compile(r"([<\[])([^<>\[\]/]*(?:think|reason)[^<>\[\]/]*)([>\]])(\s*)$", re.IGNORECASE)
+_OPENED = re.compile(r"([<\[][^<>\[\]/]*(?:think|reason)[^<>\[\]/]*[>\]])(\s*)$", re.IGNORECASE)
 # How chat templates accept a past turn's reasoning.
 _TURNS = (
     {"content": _ANSWER, "reasoning_content": _REASONING},
@@ -124,9 +124,8 @@ def read_turn(render: Render, variables: Mapping, block: "tuple[str, str] | None
         close = found[1].split(_REASONING, 1)[1].split(_ANSWER, 1)[0]
         break
     if block is None and close is None and (opened := _OPENED.search(tail)):
-        # The template leaves reasoning out of past turns, but the tag it opens names the one that closes it.
-        left, name, right, space = opened.groups()
-        block = opened.group().rstrip(), f"{space}{left}/{name}{right}{space * 2}"
+        # The template leaves reasoning out of past turns, but the tag it opens names its closing one.
+        block = _block(*opened.groups())
     if block is not None:
         opened = tail.rstrip().endswith(block[0].strip())
         reason, close = "" if opened else block[0], block[1]
@@ -142,6 +141,19 @@ def read_turn(render: Render, variables: Mapping, block: "tuple[str, str] | None
 def answer_lead(text: str) -> str:
     """``text`` without a last space, which belongs to the answer's first token (``" Yes"``)."""
     return text.rstrip(" ")
+
+
+def _block(tag: str, space: str = "\n") -> "tuple[str, str]":
+    """The texts that open and close reasoning in a ``tag``, spaced the way most families do."""
+    return tag + space, f"{space}{tag[0]}/{tag[1:]}{space * 2}"
+
+
+def read_tags(tokenizer) -> "tuple[str, str] | None":
+    """The block of the reasoning tags in a model's vocabulary, None unless it has exactly one pair."""
+    added = {str(token) for token in getattr(tokenizer, "added_tokens_decoder", {}).values()}
+    blocks = [_block(tag) for tag in added if _OPENED.fullmatch(tag)]
+    blocks = [block for block in blocks if block[1].strip() in added]
+    return blocks[0] if len(blocks) == 1 else None
 
 
 def read_preamble(render: Render) -> "str | None":
