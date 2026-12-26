@@ -17,7 +17,7 @@ require("torch", "hf", "HuggingFaceVLM")
 require("transformers", "hf", "HuggingFaceVLM")
 
 import torch
-from transformers import AutoProcessor, GenerationConfig
+from transformers import AutoProcessor, EosTokenCriteria, GenerationConfig
 
 from .backend import (
     DEFAULT_MAX_REPLY_TOKENS,
@@ -57,6 +57,10 @@ _SAMPLING_ONLY = frozenset({"temperature", "top_k", "top_p", "min_p", "typical_p
 # Caller settings that choose generated tokens; the exact read never receives them.
 _DECODING_KEYS = _SAMPLING_ONLY | {"do_sample", "repetition_penalty",
                                    "no_repeat_ngram_size", "num_beams"}
+
+
+class _StopAtTag(EosTokenCriteria):
+    """A type of its own, because ``generate()`` drops its end-of-sequence criterion for a given one."""
 
 
 def _decoding_kwargs(inference_kwargs) -> dict:
@@ -168,8 +172,9 @@ class HuggingFaceVLM(LocalBackend):
                inference_kwargs):
         rows = [Row(self._render_prompt(images, p, system_prompt, variables)) for p in prompts]
         if mode == "generate":
-            for row, completion in zip(rows, self._generate(images, rows, inference_kwargs, stop=opener)):
-                row.opened = completion.stopped and not completion.raw.strip()
+            completions = self._generate(images, rows, inference_kwargs, opener=opener)
+            for row, completion in zip(rows, completions):
+                row.opened = self._opens(completion.raw, opener)
                 row.output = VLMOutput(token_probs=None, text=completion.reply)
         elif mode == "score":
             first = self._first_id(opener)
@@ -202,7 +207,7 @@ class HuggingFaceVLM(LocalBackend):
             return [row for text in texts for row in run(self._prepare_rows([text], images))]
         return run(inputs)
 
-    def _generate(self, images, rows, inference_kwargs, *, max_tokens=None, stop=None):
+    def _generate(self, images, rows, inference_kwargs, *, max_tokens=None, stop=None, opener=None):
         eos_ids = self._eos_token_ids()
         pad_id = self._pad_token_id(eos_ids)
         if max_tokens is None:
@@ -211,15 +216,12 @@ class HuggingFaceVLM(LocalBackend):
                 kwargs["max_new_tokens"] = DEFAULT_MAX_REPLY_TOKENS
             params = {**_without_decoding(kwargs), **_decoding_kwargs(kwargs)}
         else:
-            # An explicit pad id: generate() would otherwise pad finished rows
-            # with the first stop id.
             params = {**_decoding_kwargs(inference_kwargs), "max_new_tokens": max_tokens,
                       "pad_token_id": pad_id}
         if stop is not None:
-            given = params.get("stop_strings") or []
-            params.update(
-                stop_strings=[*([given] if isinstance(given, str) else given), stop], tokenizer=self._tokenizer()
-            )
+            params.update(stop_strings=[stop], tokenizer=self._tokenizer())
+        if (tag := self._added_id(opener)) is not None:  # what follows it is not needed
+            params["stopping_criteria"] = [*(params.get("stopping_criteria") or []), _StopAtTag(tag)]
         stop_ids = {*eos_ids, *([pad_id] if pad_id is not None else [])}
 
         def run(inputs):
@@ -230,7 +232,7 @@ class HuggingFaceVLM(LocalBackend):
             if sequences is None:
                 return [Completion(None) for _ in range(self._infer_batch_size(inputs))]
             replies = self._decode_generated_sequences(sequences)
-            if max_tokens is None and stop is None:
+            if max_tokens is None and opener is None:
                 return [Completion(reply, reply) for reply in replies]
             return [
                 self._completion(sequence, reply, stop, stop_ids)
@@ -246,7 +248,7 @@ class HuggingFaceVLM(LocalBackend):
         raw = self._decode_sequence(ids[:end], skip_special_tokens=False)
         stopped = stop is not None and stop in raw
         if stopped:
-            raw, reply = raw[: raw.index(stop)], reply.partition(stop)[0]
+            raw = raw[: raw.index(stop)]
         return Completion(reply, raw, stopped, cut=end == len(ids) and not stopped)
 
     def _outputs_from_probs(self, probs, interest_tokens):

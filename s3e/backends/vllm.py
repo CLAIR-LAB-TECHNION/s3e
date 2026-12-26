@@ -190,8 +190,12 @@ class VLLMBackend(LocalBackend):
                 {"role": "user", "content": image_content + [{"type": "text", "text": prompt}]}
             )
             conversations.append(messages)
+        tag = self._added_id(opener) if mode == "generate" else None
+        if tag is not None:  # what follows it is not needed
+            stops = [*(inference_kwargs.get("stop_token_ids") or []), tag]
+            inference_kwargs = {**inference_kwargs, "stop_token_ids": stops}
         params = (
-            self._reply_params(inference_kwargs, opener) if mode == "generate"
+            self._build_sampling_params(True, **inference_kwargs) if mode == "generate"
             else SamplingParams(max_tokens=1, temperature=0.0) if mode == "render"
             else self._build_sampling_params(False, interest_tokens is not None, **inference_kwargs)
         )
@@ -211,9 +215,10 @@ class VLLMBackend(LocalBackend):
                 entry = output.outputs[0].logprobs[0].get(first)
                 row.opened = entry is not None and entry.rank == 1
             elif mode == "generate":
-                completion = self._completion(output, opener)
-                row.output = VLMOutput(token_probs=None, text=completion.reply)
-                row.opened = completion.stopped and not completion.raw.strip()
+                reply = output.outputs[0]
+                row.output = VLMOutput(token_probs=None, text=reply.text)
+                raw = self._tokenizer().decode(reply.token_ids) if opener else ""
+                row.opened = self._opens(raw, opener)
             rows.append(row)
         return rows
 
@@ -263,9 +268,11 @@ class VLLMBackend(LocalBackend):
         return {"prompt": text, "multi_modal_data": {"image": list(images)}}
 
     def _generate(self, images, rows, inference_kwargs, *, max_tokens=None, stop=None):
+        # A stop text is matched in the output, so special tokens must be in it.
+        stopping = {"stop": [stop], "skip_special_tokens": False} if stop else {}
         params = (
-            self._reply_params(inference_kwargs, stop) if max_tokens is None
-            else SamplingParams(**_decoding(inference_kwargs), max_tokens=max_tokens, **self._stopping(stop))
+            self._build_sampling_params(True, **inference_kwargs) if max_tokens is None
+            else SamplingParams(**_decoding(inference_kwargs), max_tokens=max_tokens, **stopping)
         )
         return [self._completion(output, stop) for output in self._continue(images, rows, params)]
 
@@ -280,24 +287,11 @@ class VLLMBackend(LocalBackend):
         return outputs
 
     @staticmethod
-    def _stopping(stop) -> dict:
-        # A stop text is matched in the output, so special tokens must be in it.
-        return {"stop": [stop], "skip_special_tokens": False} if stop else {}
-
-    def _reply_params(self, inference_kwargs, stop=None):
-        given = inference_kwargs.get("stop") or []
-        stops = [*([given] if isinstance(given, str) else given), stop]
-        return self._build_sampling_params(
-            True, **{**inference_kwargs, **self._stopping(stop), **({"stop": stops} if stop else {})}
-        )
-
-    def _completion(self, output, stop) -> Completion:
+    def _completion(output, stop) -> Completion:
         completion = output.outputs[0]
         stopped = bool(stop) and completion.finish_reason == "stop" and completion.stop_reason == stop
-        reply = completion.text
-        if stop:  # special tokens were kept to match it
-            reply = self._tokenizer().decode(completion.token_ids, skip_special_tokens=True).partition(stop)[0]
-        return Completion(reply, completion.text, stopped=stopped, cut=completion.finish_reason == "length")
+        cut = completion.finish_reason == "length"
+        return Completion(completion.text, completion.text, stopped, cut)
 
     def _check_continuations(self, prefix_ids, outputs) -> None:
         """Raise unless every continuation's ids extend those ``LLM.chat`` scored.

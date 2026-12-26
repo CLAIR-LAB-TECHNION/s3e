@@ -7,6 +7,7 @@ integration against tiny real models, and the shared backend contract.
 
 import copy
 import math
+import string
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +15,18 @@ from PIL import Image
 
 torch = pytest.importorskip("torch", reason="torch not installed (s3e[hf])")
 pytest.importorskip("transformers", reason="transformers not installed (s3e[hf])")
+
+from tokenizers import Tokenizer
+from tokenizers.decoders import Fuse
+from tokenizers.models import BPE
+from transformers import (
+    GenerationConfig,
+    GenerationMixin,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerFast,
+)
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from s3e import Options, Reasoning
 from s3e.backends.backend import DEFAULT_MAX_REPLY_TOKENS, VLMOutput
@@ -989,6 +1002,46 @@ def _logits_for(probs_by_id):
     return row
 
 
+class _Reciter(PreTrainedModel, GenerationMixin):
+    """A model that writes the same tokens after any prompt, and counts them."""
+
+    def __init__(self, ids, vocab_size):
+        super().__init__(PretrainedConfig(num_hidden_layers=1, hidden_size=1, num_attention_heads=1))
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.ids, self.vocab_size, self.steps = ids, vocab_size, 0
+
+    def prepare_inputs_for_generation(self, input_ids, attention_mask=None, **kwargs):
+        return {"input_ids": input_ids}
+
+    def forward(self, input_ids, attention_mask=None, **kwargs):
+        written = torch.tensor([[self.ids[self.steps]]])
+        logits = torch.nn.functional.one_hot(written, self.vocab_size) * 9.0
+        self.steps += 1
+        return CausalLMOutputWithPast(logits=logits)
+
+
+def _reciting_vlm(written):
+    from s3e.backends.huggingface import HuggingFaceVLM
+
+    letters = Tokenizer(BPE({letter: i for i, letter in enumerate(string.printable)}, []))
+    letters.decoder = Fuse()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=letters, eos_token="<eos>", pad_token="<eos>")
+    tokenizer.add_tokens(["<think>", "</think>"])
+    processor = MagicMock(tokenizer=tokenizer, chat_template=None, **{
+        "apply_chat_template.return_value": "q",
+        "side_effect": lambda text, **kwargs: {"input_ids": tokenizer(text, return_tensors="pt")["input_ids"]},
+        "decode.side_effect": tokenizer.decode,
+        "batch_decode.side_effect": tokenizer.batch_decode,
+    })
+    reciter = _Reciter(tokenizer(written)["input_ids"], len(tokenizer))
+    with patch("s3e.backends.huggingface._AutoModelClass") as models, patch(
+        "s3e.backends.huggingface.AutoProcessor"
+    ) as processors:
+        models.from_pretrained.return_value = reciter
+        processors.from_pretrained.return_value = processor
+        return HuggingFaceVLM("test/model"), reciter
+
+
 class TestHuggingFaceVLMReasoning:
     """The primitives the shared protocol (``s3e.backends.local``) runs on."""
 
@@ -1057,31 +1110,19 @@ class TestHuggingFaceVLMReasoning:
         assert row.opened is opened
         assert row.output.token_probs == pytest.approx({"Yes": 0.6 if top == 3 else 0.0, "No": 0.4}, abs=1e-6)
 
-    @pytest.mark.parametrize("generated, opened", [([OPEN], True), ([2, OPEN], False), ([3], False)])
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_generating_marks_a_row_that_starts_with_the_opener(
-        self, mock_model_cls, mock_proc_cls, generated, opened
-    ):
-        vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls, generate=lambda **kw: torch.tensor([[1, 2, *generated]])
-        )
-        [row] = vlm._start([], ["q"], None, {}, "generate", "<think>", None, {})
-        assert row.opened is opened
-        assert model.generate.call_args.kwargs["stop_strings"] == ["<think>"]
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_a_stop_text_joins_the_callers_and_stays_out_of_the_reply(self, mock_model_cls, mock_proc_cls):
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls, generate=lambda **kw: torch.tensor([[1, 2, 3, OPEN, 4]])
-        )
-        processor.batch_decode.side_effect = lambda seqs, **kwargs: ["".join(VOCAB[int(i)] for i in seq) for seq in seqs]
-
-        [completion] = vlm._generate([], [Row("chat:q")], {"stop_strings": "\n"}, stop="<think>")
-
-        assert completion.reply == "Yes"
-        assert model.generate.call_args.kwargs["stop_strings"] == ["\n", "<think>"]
+    @pytest.mark.parametrize("written, kwargs, opened, reply, steps", [
+        ("<think>r</think>Yes", {}, True, "<think>", 1),  # no more than the tag is needed
+        ("Yes<eos>rr", {}, False, "Yes", 4),
+        ("Yes. No", {"stop_strings": "."}, False, "Yes.", 4),
+        ("Yes. No", {"generation_config": GenerationConfig(stop_strings=["."], max_new_tokens=9)}, False, "Yes.", 4),
+    ], ids=["reasoning", "answer", "callers-stop", "configured-stop"])
+    def test_generate_ends_a_reply_where_it_should(self, written, kwargs, opened, reply, steps):
+        """Over the library's own ``generate()`` and tokenizer, with a model that recites ``written``."""
+        vlm, model = _reciting_vlm(written)
+        if kwargs:
+            kwargs = {**kwargs, "tokenizer": vlm._tokenizer()}
+        [row] = vlm._start([], ["q"], None, {}, "generate", "<think>", None, kwargs)
+        assert (row.opened, row.output.text, model.steps) == (opened, reply, steps)
 
     @pytest.mark.parametrize("generated, raw, stopped, cut", [
         ([2, 2, SHUT], "rr", True, False),

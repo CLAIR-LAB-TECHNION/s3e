@@ -764,23 +764,23 @@ class TestVLLMBackendReasoning:
         assert row.opened is opened
         assert row.output.token_probs == pytest.approx({"Yes": 0.6 if top == 3 else 0.0, "No": 0.4})
 
-    @pytest.mark.parametrize("stop_reason, finish_reason, text, opened", [
-        ("<think>", "stop", "", True),
-        ("<think>", "stop", "r", False),
-        (None, "stop", "", False),
-    ])
+    @pytest.mark.parametrize("token_ids, opened", [([OPEN], True), ([2, OPEN], False), ([3], False)])
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_generating_marks_a_row_that_stops_at_the_opener_at_once(
-        self, mock_llm_cls, mock_sp_cls, stop_reason, finish_reason, text, opened
+    def test_generating_marks_a_row_that_starts_with_the_opener(
+        self, mock_llm_cls, mock_sp_cls, token_ids, opened
     ):
         backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [_request_output(stop_reason=stop_reason, text=text)]
+        mock_llm.get_tokenizer.return_value.added_tokens_decoder = {OPEN: "<think>"}
+        mock_llm.chat.return_value = [_request_output(token_ids=token_ids, text="as is")]
 
-        [row] = backend._start([], ["q"], None, {}, "generate", "<think>", None, {"stop": "END"})
+        [row] = backend._start([], ["q"], None, {}, "generate", "<think>", None,
+                               {"stop": "END", "stop_token_ids": [4]})
 
-        assert row.opened is opened
-        assert mock_sp_cls.call_args.kwargs["stop"] == ["END", "<think>"]
+        assert (row.opened, row.output.text) == (opened, "as is")
+        params = mock_sp_cls.call_args.kwargs
+        assert (params["stop"], params["stop_token_ids"]) == ("END", [4, OPEN])
+        assert "skip_special_tokens" not in params
 
     @pytest.mark.parametrize("output, raw, stopped, cut", [
         (_request_output(token_ids=[2, 2], text="rr", stop_reason="</think>"), "rr", True, False),

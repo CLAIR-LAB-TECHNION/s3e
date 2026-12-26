@@ -192,9 +192,19 @@ class LocalBackend(VLMBackend):
 
     def _delimiter(self, close: str) -> str:
         """The text in ``close`` that ends the reasoning: its first added token, else all of it."""
-        text, tokenizer = close.strip(), self._tokenizer()
+        text = close.strip()
+        first = self._added_id(text)
+        return text if first is None else self._tokenizer().decode([first])
+
+    def _added_id(self, text: "str | None") -> "int | None":
+        """The token ``text`` starts with, if it is an added one, which other text does not hold."""
         first = self._first_id(text)
-        return tokenizer.decode([first]) if first is not None and first in getattr(tokenizer, "added_tokens_decoder", {}) else text
+        return first if first in getattr(self._tokenizer(), "added_tokens_decoder", {}) else None
+
+    def _opens(self, raw: str, opener: "str | None") -> bool:
+        """Whether a reply, with its special tokens, starts with ``opener`` or stopped inside it."""
+        raw = raw.lstrip()
+        return bool(opener and raw) and (raw.startswith(opener) or opener.startswith(raw))
 
     def _first_id(self, text: "str | None") -> "int | None":
         """The first token of ``text``, which a model that starts with it writes first."""
