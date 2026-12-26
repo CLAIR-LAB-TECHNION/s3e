@@ -303,6 +303,12 @@ class TestPlans:
         backend.templater.chat_template = None
         assert backend.prepare(Options()).variables == {"enable_reasoning": False}
 
+    def test_a_template_error_is_shown_as_it_is(self):
+        backend = FakeLocal("{{ raise_exception('no pictures') }}", thinker())
+        content = [{"type": "image"}, {"type": "text", "text": "Q"}]
+        with pytest.raises(ValueError, match="no pictures"):
+            backend._apply_template([{"role": "user", "content": content}], True, {})
+
     def test_a_template_that_wants_text_is_given_text(self):
         backend = FakeLocal(t.SWITCH_ON, thinker(), strings_only=True)
         assert backend.prepare(Options("on")).policy["reasoning"]["turn"] == ["", t.SHUT, t.SHUT]

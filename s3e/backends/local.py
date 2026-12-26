@@ -131,11 +131,14 @@ class LocalBackend(VLMBackend):
 
         try:
             return render(messages)
-        except Exception:
-            return render([
-                {**m, "content": m["content"][0]["text"]} if m["role"] != "assistant" else m
-                for m in messages
-            ])
+        except Exception as error:
+            try:
+                return render([
+                    {**m, "content": m["content"][0]["text"]} if m["role"] != "assistant" else m
+                    for m in messages
+                ])
+            except Exception:
+                raise error from None
 
     def prepare(self, options: Options) -> LocalPlan:
         if options not in self._plans:
