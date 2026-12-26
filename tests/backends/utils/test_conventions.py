@@ -79,6 +79,20 @@ def test_a_template_that_rejects_the_request_has_no_turn():
     assert read_preamble(refuses) is None
 
 
+def test_only_variables_of_the_template_are_tried():
+    source = "{# thinking #}{% set reasoning_hint = 'think' %}{% generation %}{% endgeneration %}" + t.SWITCH_OFF
+    render, tried = renderer(t.SWITCH_OFF), set()
+
+    def record(messages, generate, variables):
+        tried.update(variables)
+        return render(messages, generate, variables)
+
+    assert discover_controls(source, record) == {
+        "off": {"enable_reasoning": False}, "on": {"enable_reasoning": True}
+    }
+    assert tried == {"enable_reasoning"}
+
+
 def test_without_a_template_there_are_no_controls():
     assert discover_controls(None, renderer(t.SWITCH_OFF)) == {}
 

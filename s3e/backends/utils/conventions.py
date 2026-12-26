@@ -171,7 +171,11 @@ def discover_controls(template: "str | None", render: Render) -> dict:
         return controls
     on: dict = {}
     levels: dict[str, dict] = {}
-    names = sorted(set(re.findall(r"(?<![\w.\"'])[A-Za-z_]\w*(?!\w)", template)))
+    from jinja2 import meta
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+
+    parsed = _compile_jinja_template(template).environment.parse(template)
+    names = sorted(meta.find_undeclared_variables(parsed))
     for name in filter(_ABOUT_REASONING.search, names):
         seen = {value: _try(render, [_user()], True, {name: value}) for value in (False, True, _UNKNOWN)}
         echoes = seen[_UNKNOWN] is not None and _UNKNOWN in seen[_UNKNOWN]
