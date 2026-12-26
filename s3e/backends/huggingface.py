@@ -178,7 +178,8 @@ class HuggingFaceVLM(LocalBackend):
                 row.output = VLMOutput(token_probs=None, text=completion.reply)
         elif mode == "score":
             first = self._first_id(opener)
-            for row, (output, top) in zip(rows, self._read(images, rows, interest_tokens, inference_kwargs)):
+            reads = self._read(images, rows, interest_tokens, inference_kwargs)
+            for row, (output, top) in zip(rows, reads):
                 row.output, row.opened = output, top == first
         return rows
 
@@ -195,7 +196,8 @@ class HuggingFaceVLM(LocalBackend):
         def read(inputs):
             probs = self._forward_next_token_probs(inputs, **kwargs)
             self._check_left_padded(inputs)
-            return list(zip(self._outputs_from_probs(probs, interest_tokens), probs.argmax(dim=-1).tolist()))
+            outputs = self._outputs_from_probs(probs, interest_tokens)
+            return list(zip(outputs, probs.argmax(dim=-1).tolist()))
 
         return self._by_rows([row.text for row in rows], images, read)
 

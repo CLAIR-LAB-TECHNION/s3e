@@ -118,7 +118,8 @@ def read_turn(render: Render, variables: Mapping, block: "tuple[str, str] | None
         found = lead(turn, _REASONING)
         if found is None or _ANSWER not in found[1].split(_REASONING, 1)[1]:
             continue
-        if isinstance(turn["content"], list) and lead({"content": turn["content"][1:]}, _ANSWER) != plain:
+        parts = turn["content"]
+        if isinstance(parts, list) and lead({"content": parts[1:]}, _ANSWER) != plain:
             continue  # the template prints content parts as they are instead of reading them
         reason = beyond(found[0])
         close = found[1].split(_REASONING, 1)[1].split(_ANSWER, 1)[0]
@@ -133,7 +134,8 @@ def read_turn(render: Render, variables: Mapping, block: "tuple[str, str] | None
     if direct is None:
         # The prompt holds a block the template leaves out of past turns. Its answer
         # follows the rest of ``close``: all of it, or what a closed block still lacks.
-        held = next((n for n in range(len(close), 0, -1) if tail.endswith(close[:n]) and close[:n].strip()), 0)
+        heads = (close[:n] for n in range(len(close), 0, -1))
+        held = next((len(head) for head in heads if tail.endswith(head) and head.strip()), 0)
         direct = close[held:] if held or reason == "" else ""
     return Turn(reason, answer_lead(close), answer_lead(direct))
 
@@ -219,7 +221,7 @@ def discover_controls(template: "str | None", render: Render) -> dict:
             levels.setdefault(level, {})[name] = level
         if offered:
             top = {name: offered[-1]}
-            # The default may be off under a word S3E does not know: then only a level leads to reasoning.
+            # The default may be off under an unknown word: then only a level leads to reasoning.
             silent = read_turn(render, {}).reason is None and read_turn(render, top).reason is not None
             if known.get("none") == default or silent:
                 on.update(top)

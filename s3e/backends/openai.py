@@ -69,7 +69,9 @@ class OpenAIVLM(VLMBackend):
         returns text only, like the other backends.
         """
         if "reasoning_effort" in inference_kwargs:
-            raise ValueError("ask for reasoning with options=Options(reasoning=...), not reasoning_effort")
+            raise ValueError(
+                "ask for reasoning with options=Options(reasoning=...), not reasoning_effort"
+            )
         if plan is not None and "reasoning_effort" in plan.policy:
             inference_kwargs["reasoning_effort"] = plan.policy["reasoning_effort"]
         sends_default = self._send_default_temperature and "temperature" not in inference_kwargs

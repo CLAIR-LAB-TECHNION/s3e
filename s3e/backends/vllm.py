@@ -121,8 +121,8 @@ class VLLMBackend(LocalBackend):
     """
 
     _no_template_hint = (
-        " vLLM may have chosen a tokenizer without one, as it does for Mistral's own repos. If the repo ships "
-        "one, pass tokenizer_mode='hf', config_format='hf', load_format='hf'."
+        " vLLM may have chosen a tokenizer without one, as it does for Mistral's own repos. "
+        "If the repo ships one, pass tokenizer_mode='hf', config_format='hf', load_format='hf'."
     )
 
     def __init__(
@@ -270,7 +270,8 @@ class VLLMBackend(LocalBackend):
 
     def _score(self, images, rows, interest_tokens, inference_kwargs):
         params = self._build_sampling_params(False, interest_tokens is not None, **inference_kwargs)
-        return [self._to_vlm_output(output, interest_tokens) for output in self._continue(images, rows, params)]
+        outputs = self._continue(images, rows, params)
+        return [self._to_vlm_output(output, interest_tokens) for output in outputs]
 
     def _continue(self, images, rows, params):
         """``LLM.generate`` from each row's text, checked to extend the prompt ``LLM.chat`` rendered."""
@@ -294,7 +295,8 @@ class VLLMBackend(LocalBackend):
         decode = self._tokenizer().decode
         for chat_ids, output in zip(prefix_ids, outputs):
             kept, ids = max(len(chat_ids) - 1, 0), list(output.prompt_token_ids or [])
-            if ids[:kept] != list(chat_ids[:kept]) or not decode(ids[kept:]).startswith(decode(chat_ids[kept:])):
+            same = ids[:kept] == list(chat_ids[:kept])
+            if not (same and decode(ids[kept:]).startswith(decode(chat_ids[kept:]))):
                 raise RuntimeError(
                     f"vLLM tokenized the prompt continued past {self.model_id}'s "
                     "reasoning differently from the one LLM.chat scored, so the "

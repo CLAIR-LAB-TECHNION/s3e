@@ -161,7 +161,8 @@ class LocalBackend(VLMBackend):
     def _resolve(self, reasoning: Reasoning) -> LocalPlan:
         """How to ask this model for ``reasoning``, and where its answer starts."""
         known, effort = self._convention, reasoning.effort
-        sources = (getattr(owner, "chat_template", None) for owner in (self._templater(), self._tokenizer()))
+        owners = (self._templater(), self._tokenizer())
+        sources = (getattr(owner, "chat_template", None) for owner in owners)
         template = next((source for source in sources if isinstance(source, str)), None)
         if effort != "off" and template is None and known.controls is None:
             raise ValueError(
@@ -169,9 +170,10 @@ class LocalBackend(VLMBackend):
                 + self._no_template_hint
             )
         if self._controls is None:
-            self._controls = dict(
-                discover_controls(template, self._apply_template) if known.controls is None else known.controls
-            )
+            found = known.controls
+            if found is None:
+                found = discover_controls(template, self._apply_template)
+            self._controls = dict(found)
         controls = self._controls
         variables = dict(controls.get(effort, controls.get("on", {}) if effort != "off" else {}))
         turn = read_turn(self._apply_template, variables, known.block)
@@ -179,8 +181,8 @@ class LocalBackend(VLMBackend):
             turn = read_turn(self._apply_template, variables, read_tags(self._tokenizer()))
         if effort != "off" and (turn.reason is None or not turn.close):
             raise ValueError(
-                f"{self.model_id} cannot be asked to reason: its chat template shows no reasoning. If the "
-                "model does reason, describe how with convention=Convention(...)."
+                f"{self.model_id} cannot be asked to reason: its chat template shows no reasoning. "
+                "If the model does reason, describe how with convention=Convention(...)."
             )
         if effort not in ("off", "on") and effort not in controls:
             offered = [level for level in controls if level != "off"] or ["on"]
@@ -194,7 +196,9 @@ class LocalBackend(VLMBackend):
             return LocalPlan({"reasoning": policy}, **plan)
 
         if reasoning.truncation_notice and stop in reasoning.truncation_notice:
-            raise ValueError(f"truncation_notice contains {stop!r}, which ends {self.model_id}'s reasoning")
+            raise ValueError(
+                f"truncation_notice contains {stop!r}, which ends {self.model_id}'s reasoning"
+            )
         preamble = known.preamble
         if preamble is None and effort not in controls:
             preamble = read_preamble(self._apply_template)
@@ -228,7 +232,9 @@ class LocalBackend(VLMBackend):
     def _first_id(self, text: "str | None") -> "int | None":
         """The first token of ``text``, which a model that starts with it writes first."""
         tokenizer = self._tokenizer()
-        return int(tokenizer.encode(text, add_special_tokens=False)[0]) if text and tokenizer is not None else None
+        if not text or tokenizer is None:
+            return None
+        return int(tokenizer.encode(text, add_special_tokens=False)[0])
 
     def _score_answers(self, images, rows, interest_tokens, inference_kwargs) -> "list[VLMOutput]":
         """Score each row's answer, past whitespace the model still puts before it.
@@ -239,7 +245,9 @@ class LocalBackend(VLMBackend):
         outputs = self._score(images, rows, interest_tokens, inference_kwargs)
         astray = [i for i, output in enumerate(outputs) if output.argmax_in_interest is False]
         if astray:
-            ahead = self._generate(images, [rows[i] for i in astray], inference_kwargs, max_tokens=_MAX_GAP_TOKENS)
+            ahead = self._generate(
+                images, [rows[i] for i in astray], inference_kwargs, max_tokens=_MAX_GAP_TOKENS
+            )
             gaps = {
                 i: answer_lead(c.raw[: len(c.raw) - len(c.raw.lstrip())])
                 for i, c in zip(astray, ahead)
@@ -247,7 +255,8 @@ class LocalBackend(VLMBackend):
             moved = [i for i, gap in gaps.items() if gap]
             if moved:
                 further = [Row(rows[i].text + gaps[i], rows[i].ids) for i in moved]
-                for i, output in zip(moved, self._score(images, further, interest_tokens, inference_kwargs)):
+                scored = self._score(images, further, interest_tokens, inference_kwargs)
+                for i, output in zip(moved, scored):
                     outputs[i] = output
         return outputs
 
@@ -301,10 +310,11 @@ class LocalBackend(VLMBackend):
             thoughts = self._generate(
                 images, started, inference_kwargs, max_tokens=plan.budget, stop=plan.stop
             )
-            cut = "\n" + (f"{plan.notice}\n" if plan.notice else "") + plan.resume
+            notice = f"{plan.notice}\n" if plan.notice else ""
             ended = after(started, [
+                t.raw + plan.resume if t.stopped
                 # The budget can cut a character in half, which decodes to U+FFFD.
-                t.raw + plan.resume if t.stopped else t.raw.rstrip("\ufffd") + (cut if t.cut else "\n" + plan.resume)
+                else t.raw.rstrip("\ufffd") + "\n" + (notice if t.cut else "") + plan.resume
                 for t in thoughts
             ])
             seen = [(t.raw.strip(), t.cut) for t in thoughts]
