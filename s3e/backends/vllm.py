@@ -40,6 +40,7 @@ design with full context):
 """
 
 import math
+from functools import partial
 
 from .._deps import require
 
@@ -206,10 +207,10 @@ class VLLMBackend(LocalBackend):
         first = self._first_id(opener)
         rows = []
         for output, prompt in zip(outputs, prompts):
-            row = Row(
-                self._prompt_text(output, images, prompt, system_prompt, variables),
-                list(output.prompt_token_ids or []),
-            )
+            text = output.prompt
+            if not isinstance(text, str):  # LLM.chat did not keep it
+                text = partial(self._render_prompt, images, prompt, system_prompt, variables)
+            row = Row(text, list(output.prompt_token_ids or []))
             if mode == "score":
                 row.output = self._to_vlm_output(output, interest_tokens)
                 entry = output.outputs[0].logprobs[0].get(first)
@@ -221,15 +222,6 @@ class VLLMBackend(LocalBackend):
                 row.opened = self._opens(raw, opener)
             rows.append(row)
         return rows
-
-    def _prompt_text(self, output, images, prompt, system_prompt, variables) -> str:
-        """The prompt text ``LLM.chat`` rendered for ``output``.
-
-        Falls back to the tokenizer's chat template for outputs without it.
-        """
-        if isinstance(output.prompt, str):
-            return output.prompt
-        return self._render_prompt(images, prompt, system_prompt, variables)
 
     def _render_prompt(self, images, prompt, system_prompt=None, variables=None) -> str:
         """Render one conversation to text with the tokenizer's chat template.

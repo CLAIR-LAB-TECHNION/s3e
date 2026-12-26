@@ -16,7 +16,7 @@ scoring and generating batches.
 """
 
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from ..options import DEFAULT_REASONING_BUDGET, Options, Reasoning
@@ -55,15 +55,20 @@ class LocalPlan(Plan):
 class Row:
     """One query on its way through a backend.
 
-    ``text`` is the rendered prompt and ``ids`` the token ids it was scored as
-    (empty when the backend does not tell). ``output`` is what was read after it,
-    and ``opened`` whether the model started to reason there instead.
+    ``prompt`` is the rendered prompt, or what renders it if it is needed, and ``ids``
+    the token ids it was scored as (empty when the backend does not tell). ``output``
+    is what was read after it, and ``opened`` whether the model started to reason
+    there instead.
     """
 
-    text: str
+    prompt: "str | Callable[[], str]"
     ids: "list[int]" = field(default_factory=list)
     output: "VLMOutput | None" = None
     opened: bool = False
+
+    @property
+    def text(self) -> str:
+        return self.prompt if isinstance(self.prompt, str) else self.prompt()
 
 
 @dataclass

@@ -833,8 +833,10 @@ class TestVLLMBackendReasoning:
         tokenizer = mock_llm.get_tokenizer.return_value
         tokenizer.chat_template = None
         del tokenizer.added_tokens_decoder
+        tokenizer.apply_chat_template.side_effect = ValueError("no chat template")
+        mock_llm.chat.return_value = [_request_output(prompt=None, text="Yes")]
 
-        assert backend.prepare(Options()).variables == {}
+        assert backend.query([], "q", generate=True).text == "Yes"
         with pytest.raises(ValueError, match="no chat template.*tokenizer_mode='hf'"):
             backend.prepare(Options("on"))
 
@@ -879,8 +881,8 @@ class TestVLLMBackendReasoning:
 
         [row] = backend._start([image], ["q"], "sys", {"enable_reasoning": True}, "render", None, None, {})
 
-        rendered = mock_llm.get_tokenizer.return_value.apply_chat_template.call_args
         assert row.text == "render:q"
+        rendered = mock_llm.get_tokenizer.return_value.apply_chat_template.call_args
         assert rendered.args[0][0] == mock_llm.chat.call_args.args[0][0][0] == {"role": "system", "content": "sys"}
         assert rendered.args[0][-1]["content"][0] == {"type": "image"}
         assert rendered.kwargs["enable_reasoning"] is True
