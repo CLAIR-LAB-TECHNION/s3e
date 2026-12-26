@@ -3,7 +3,7 @@
 
 """QueryEngine: images + queries + an answer space -> predictions."""
 
-import copy
+import json
 import sys
 import warnings
 from collections.abc import Sequence
@@ -245,9 +245,9 @@ class QueryEngine:
         if model_id is not None:
             policy["model_id"] = model_id
         plan = self.backend.prepare(options or self.options)
-        policy.update(copy.deepcopy(plan.policy) if plan is not None else {})
+        policy.update(plan.policy if plan is not None else {})
         policy.update({k: merged[k] for k in _POLICY_KEYS if merged.get(k) is not None})
-        return policy
+        return json.loads(json.dumps(policy))  # as a saved calibrator holds it
 
     def _merged_kwargs(self, inference_kwargs: "dict | None") -> dict:
         return {**self.inference_kwargs, **(inference_kwargs or {})}

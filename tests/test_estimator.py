@@ -723,14 +723,16 @@ class TestCalibratorCompat:
     def test_collect_records_the_policy_and_platt_keeps_it(self, images, tmp_path):
         from s3e.calibration import CalibrationExample, CalibrationSet, PlattCalibrator
 
-        estimator = make_estimator(inference_kwargs={"temperature": 0.6})
+        kwargs = {"temperature": 0.6, "extra_body": {"allowed_token_ids": (1, 2)}}
+        estimator = make_estimator(inference_kwargs=kwargs)
         example = CalibrationExample(images=images, state_dict={"on(a,b)": True})
         meta = CalibrationSet.collect(estimator, [example]).meta
-        policy = {"temperature": 0.6}
+        policy = {"temperature": 0.6, "extra_body": {"allowed_token_ids": [1, 2]}}
         assert meta["generation_policy"] == policy
         self.make_calibrator(meta).save(tmp_path / "platt.json")
         loaded = PlattCalibrator.load(tmp_path / "platt.json")
         assert loaded.meta["generation_policy"] == policy
+        estimator.estimate(images, calibrator=loaded)
 
     @pytest.mark.parametrize(
         "fitted, now, call_kwargs, detail",
