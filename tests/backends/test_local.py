@@ -12,7 +12,7 @@ from backends.chat_templates import renderer
 from s3e import Options, QueryEngine, Reasoning
 from s3e.backends import VLMOutput
 from s3e.backends.local import Completion, LocalBackend, Row
-from s3e.backends.utils.conventions import Convention
+from s3e.backends.utils.conventions import Convention, Turn
 
 USER = "<|user|>Q<|end|>\n<|assistant|>"
 THOUGHT = "one two three"
@@ -90,21 +90,22 @@ class FakeLocal(LocalBackend):
             if mode != "render":
                 full = self.model(text)
                 row.opened = bool(opener) and full.startswith(opener)
-                row.output = self._output(text, generate=mode == "generate")
+                row.output = self._output(text, interest_tokens, generate=mode == "generate")
             rows.append(row)
         return rows
 
-    def _output(self, text, generate):
+    def _output(self, text, interest_tokens, generate):
         self.reads.append(text)
         full = self.model(text)
         if generate:
             return VLMOutput(token_probs=None, text=full)
         token = re.match(r" ?\w+|\s|.", full).group()
-        return VLMOutput({token: 1.0}, argmax_in_interest=token.strip() in ("Yes", "No"))
+        in_interest = None if interest_tokens is None else token.strip() in interest_tokens
+        return VLMOutput({token: 1.0}, argmax_in_interest=in_interest)
 
     def _score(self, images, rows, interest_tokens, inference_kwargs):
         self.kwargs.append(inference_kwargs)
-        return [self._output(row.text, generate=False) for row in rows]
+        return [self._output(row.text, interest_tokens, generate=False) for row in rows]
 
     def _generate(self, images, rows, inference_kwargs, *, max_tokens=None, stop=None):
         self.kwargs.append(inference_kwargs)
@@ -126,7 +127,10 @@ class FakeLocal(LocalBackend):
 
 def ask(backend, options=None, prompts=("Q",), generate=False, **kwargs):
     plan = backend.prepare(options or Options())
-    return backend.query_batch([], list(prompts), generate=generate, plan=plan, **kwargs)
+    interest_tokens = None if generate else ["Yes", "No"]
+    return backend.query_batch(
+        [], list(prompts), generate=generate, interest_tokens=interest_tokens, plan=plan, **kwargs
+    )
 
 
 def answer(output, generate):
@@ -233,11 +237,13 @@ class TestPlans:
         backend = FakeLocal(t.SWITCH_ON, thinker())
         options = Options(Reasoning("on", budget=9, truncation_notice="Cut."))
         assert backend.prepare(options).policy == {"reasoning": {
-            "effort": "on", "variables": {}, "turn": ["", t.SHUT, t.SHUT],
-            "begin": "", "preamble": None, "budget": 9, "truncation_notice": "Cut.",
+            "effort": "on", "variables": {},
+            "turn": {"reason": "", "close": t.SHUT, "direct": t.SHUT},
+            "forced": True, "preamble": None, "budget": 9, "truncation_notice": "Cut.",
         }}
         assert backend.prepare(Options()).policy == {"reasoning": {
-            "effort": "off", "variables": {"enable_reasoning": False}, "turn": [None, t.SHUT, ""],
+            "effort": "off", "variables": {"enable_reasoning": False},
+            "turn": {"reason": None, "close": t.SHUT, "direct": ""},
         }}
 
     def test_changing_a_returned_policy_does_not_change_the_plan(self):
@@ -281,7 +287,7 @@ class TestPlans:
     def test_a_convention_with_only_levels_is_a_signal_too(self):
         convention = Convention(controls={"low": {"depth": 1}})
         plan = FakeLocal(t.BLOCK_NOT_OPENED, thinker(), convention).prepare(Options("low"))
-        assert (plan.variables, plan.begin) == ({"depth": 1}, t.OPEN)
+        assert (plan.variables, plan.forced) == ({"depth": 1}, True)
 
     def test_a_notice_that_ends_the_reasoning_is_refused(self):
         with pytest.raises(ValueError, match="which ends fake/model's reasoning"):
@@ -293,7 +299,8 @@ class TestPlans:
         backend = FakeLocal(t.NO_REASONING, thinker(), known)
         assert backend.prepare(Options()).variables == {"cogitation": "skip"}
         plan = backend.prepare(Options("on"))
-        assert (plan.variables, plan.preamble, plan.begin) == ({"cogitation": "deep"}, "Think hard.", t.OPEN)
+        assert (plan.variables, plan.preamble) == ({"cogitation": "deep"}, "Think hard.")
+        assert plan.forced and plan.turn.reason == t.OPEN
 
     def test_the_template_is_found_on_the_tokenizer_too(self):
         class WithTemplate(FakeTokenizer):
@@ -311,7 +318,7 @@ class TestPlans:
 
     def test_a_template_that_wants_text_is_given_text(self):
         backend = FakeLocal(t.SWITCH_ON, thinker(), strings_only=True)
-        assert backend.prepare(Options("on")).policy["reasoning"]["turn"] == ["", t.SHUT, t.SHUT]
+        assert backend.prepare(Options("on")).turn == Turn("", t.SHUT, t.SHUT)
 
     @pytest.mark.parametrize("tokenizer, stop", [
         (None, "<|end|>\n<|assistant|><|final|>"),

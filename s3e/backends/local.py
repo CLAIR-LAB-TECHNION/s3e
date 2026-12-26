@@ -17,11 +17,18 @@ scoring and generating batches.
 
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from ..options import DEFAULT_REASONING_BUDGET, Options, Reasoning
 from .backend import Plan, VLMBackend, VLMOutput
-from .utils.conventions import Convention, Turn, discover_controls, read_preamble, read_turn
+from .utils.conventions import (
+    Convention,
+    Turn,
+    answer_lead,
+    discover_controls,
+    read_preamble,
+    read_turn,
+)
 
 
 # Most tokens of whitespace a model is followed through to reach its answer.
@@ -32,15 +39,15 @@ _MAX_GAP_TOKENS = 8
 class LocalPlan(Plan):
     """:class:`~s3e.options.Options` resolved for one local model.
 
-    ``begin`` is what to append to a prompt to start the reasoning, None when
-    there is none to start or that is left to the model. ``stop`` is the text that ends reasoning, and
-    ``resume`` what then leads to the answer, starting with ``stop``.
+    ``forced`` says to start the reasoning with ``turn.reason`` instead of leaving
+    that to the model. ``stop`` is the text that ends reasoning, and ``resume`` what
+    then leads to the answer, starting with ``stop``.
     """
 
     variables: Mapping = field(default_factory=dict)
     preamble: "str | None" = None
     turn: Turn = Turn()
-    begin: "str | None" = None
+    forced: bool = False
     stop: str = ""
     resume: str = ""
     budget: int = DEFAULT_REASONING_BUDGET
@@ -179,7 +186,7 @@ class LocalBackend(VLMBackend):
         plan = dict(
             variables=variables, turn=turn, stop=stop, resume=turn.close[turn.close.find(stop):]
         )
-        policy = {"effort": effort, "variables": variables, "turn": [turn.reason, turn.close, turn.direct]}
+        policy = {"effort": effort, "variables": variables, "turn": asdict(turn)}
         if effort == "off":
             return LocalPlan({"reasoning": policy}, **plan)
 
@@ -191,11 +198,12 @@ class LocalBackend(VLMBackend):
         budget = reasoning.budget or DEFAULT_REASONING_BUDGET
         # Starting the reasoning for a model that was not told to reason can cost it
         # accuracy, so without a signal that is left to the model.
-        begin = turn.reason if effort in controls or preamble or not turn.reason else None
-        policy.update(begin=begin, preamble=preamble, budget=budget, truncation_notice=reasoning.truncation_notice)
+        forced = effort in controls or bool(preamble) or not turn.reason
+        notice = reasoning.truncation_notice
+        policy.update(forced=forced, preamble=preamble, budget=budget, truncation_notice=notice)
         return LocalPlan(
-            {"reasoning": policy}, reasons=True, preamble=preamble, begin=begin, budget=budget,
-            notice=reasoning.truncation_notice, **plan,
+            {"reasoning": policy}, reasons=True, preamble=preamble, forced=forced, budget=budget,
+            notice=notice, **plan,
         )
 
     def _delimiter(self, close: str) -> str:
@@ -223,14 +231,16 @@ class LocalBackend(VLMBackend):
         """Score each row's answer, past whitespace the model still puts before it.
 
         The text that leads to an answer may lack that whitespace, as when a
-        :class:`Convention` names only the block. A space is left out: it
-        belongs to the answer's first token (``" Yes"``).
+        :class:`Convention` names only the block.
         """
         outputs = self._score(images, rows, interest_tokens, inference_kwargs)
         astray = [i for i, output in enumerate(outputs) if output.argmax_in_interest is False]
         if astray:
             ahead = self._generate(images, [rows[i] for i in astray], inference_kwargs, max_tokens=_MAX_GAP_TOKENS)
-            gaps = {i: c.raw[: len(c.raw) - len(c.raw.lstrip())].rstrip(" ") for i, c in zip(astray, ahead)}
+            gaps = {
+                i: answer_lead(c.raw[: len(c.raw) - len(c.raw.lstrip())])
+                for i, c in zip(astray, ahead)
+            }
             moved = [i for i, gap in gaps.items() if gap]
             if moved:
                 further = [Row(rows[i].text + gaps[i], rows[i].ids) for i in moved]
@@ -257,7 +267,7 @@ class LocalBackend(VLMBackend):
         turn = plan.turn
         # What the model does at the end of the prompt matters when its answer is read
         # there, or when whether to reason is left to it.
-        look = plan.begin is None and (plan.reasons or not turn.direct)
+        look = not plan.forced and (plan.reasons or not turn.direct)
         rows = self._start(
             images, prompts, plan.system(system_prompt), plan.variables,
             "render" if not look else "generate" if generate else "score",
@@ -275,11 +285,11 @@ class LocalBackend(VLMBackend):
         def after(rows, texts):
             return [Row(row.text + text, row.ids) for row, text in zip(rows, texts)]
 
-        unopened = [row for row in rows if plan.begin is None and not row.opened]
+        unopened = [row for row in rows if not (plan.forced or row.opened)]
         if turn.direct and unopened:
             for row, output in zip(unopened, read(after(unopened, [turn.direct] * len(unopened)))):
                 row.output = output
-        todo = [row for row in rows if plan.begin is not None or row.opened]
+        todo = [row for row in rows if plan.forced or row.opened]
         if not todo:
             return [row.output for row in rows]
 

@@ -25,7 +25,8 @@ class Reasoning:
     Args:
         effort: ``"on"`` (default) for the model's own level, ``"off"``, or one
             of :data:`LEVELS`. A model offers only some levels, and asking for
-            another raises a ``ValueError`` that lists them.
+            another raises a ``ValueError`` that lists them, unless its chat
+            template accepts any word.
         budget: Most tokens the reasoning may take. A local backend then ends
             it and reads the answer (:attr:`VLMOutput.reasoning_truncated
             <s3e.backends.VLMOutput.reasoning_truncated>`). An API enforces its

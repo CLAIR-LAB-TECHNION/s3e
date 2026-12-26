@@ -136,8 +136,12 @@ def read_turn(render: Render, variables: Mapping, block: "tuple[str, str] | None
         # follows the rest of ``close``: all of it, or what a closed block still lacks.
         held = next((n for n in range(len(close), 0, -1) if tail.endswith(close[:n]) and close[:n].strip()), 0)
         direct = close[held:] if held or reason == "" else ""
-    # A space before the answer belongs to its first token (" Yes"), so it is the model's to write.
-    return Turn(reason, close.rstrip(" "), direct.rstrip(" "))
+    return Turn(reason, answer_lead(close), answer_lead(direct))
+
+
+def answer_lead(text: str) -> str:
+    """``text`` without a last space, which belongs to the answer's first token (``" Yes"``)."""
+    return text.rstrip(" ")
 
 
 def read_preamble(render: Render) -> "str | None":

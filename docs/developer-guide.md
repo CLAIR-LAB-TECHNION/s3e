@@ -9,7 +9,7 @@ development setup, test commands, style, and release process, see
 | Module | Responsibility |
 |---|---|
 | `s3e/backends/` | The {class}`~s3e.VLMBackend` interface and {class}`~s3e.VLMOutput`; the HuggingFace, OpenAI, and vLLM backends |
-| `s3e/backends/utils/` | Helpers that are not backends: {func}`~s3e.resolve_backend` (model id → backend); a reverse token index and the reading of chat templates, shared by the local backends |
+| `s3e/backends/utils/` | Helpers that are not backends: {func}`~s3e.resolve_backend` (model id → backend), and what the local backends share, a reverse token index and the reading of chat templates |
 | `s3e/options.py` | {class}`~s3e.Options` and {class}`~s3e.Reasoning`, what a caller asks of a model on any backend |
 | `s3e/engine/` | {class}`~s3e.QueryEngine`; answer spaces ({class}`~s3e.BinaryAnswers`, {class}`~s3e.CategoricalAnswers`); results ({class}`~s3e.Prediction`, {class}`~s3e.PredictionSet`) |
 | `s3e/calibration/` | The {class}`~s3e.Calibrator` interface, {class}`~s3e.PlattCalibrator`, and calibration data ({class}`~s3e.CalibrationSet`) |
@@ -42,8 +42,8 @@ subprocesses.
 4. Each result becomes an immutable `Prediction`; probabilities, answers,
    and states are derived from the stored masses on first access. The engine
    emits one `UnmatchedAnswerWarning` per call if some queries matched no
-   option, and a `ReasoningWarning` if reasoning was asked for and cut off or
-   missing.
+   option, another if the model was more likely to say something else, and a
+   `ReasoningWarning` if reasoning was asked for and cut off or missing.
 5. With a calibrator, the estimator first checks the calibrator's recorded
    scoring mode, answer space, domain fingerprint, and generation policy
    against its own, then
