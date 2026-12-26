@@ -9,6 +9,7 @@ token_probs contains exactly those keys (absent tokens get 0.0).
 """
 
 from s3e.backends import VLMBackend, VLMOutput
+from s3e.backends.backend import Plan
 
 
 class FakeVLM(VLMBackend):
@@ -102,3 +103,25 @@ class FakeVLM(VLMBackend):
             ]
         finally:
             self._suppress_call_recording = False
+
+
+class ReasoningVLM(FakeVLM):
+    """A fake whose plan records the reasoning effort asked for.
+
+    ``thought(prompt)`` is the ``(reasoning, reasoning_truncated)`` it reports.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.prepared: list = []
+        self.thought = lambda prompt: ("because", False)
+
+    def prepare(self, options):
+        self.prepared.append(options)
+        effort = options.reasoning.effort if options.reasoning else "off"
+        return Plan({"effort": effort}, reasons=effort != "off")
+
+    def _output_for(self, prompt, generate, interest_tokens):
+        output = super()._output_for(prompt, generate, interest_tokens)
+        output.reasoning, output.reasoning_truncated = self.thought(prompt)
+        return output

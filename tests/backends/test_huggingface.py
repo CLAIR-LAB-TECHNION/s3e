@@ -7,8 +7,7 @@ integration against tiny real models, and the shared backend contract.
 
 import copy
 import math
-import warnings
-from types import SimpleNamespace
+import string
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -17,10 +16,32 @@ from PIL import Image
 torch = pytest.importorskip("torch", reason="torch not installed (s3e[hf])")
 pytest.importorskip("transformers", reason="transformers not installed (s3e[hf])")
 
-from s3e.backends.backend import DEFAULT_MAX_REPLY_TOKENS, VLMOutput
+from tokenizers import Tokenizer
+from tokenizers.decoders import Fuse
+from tokenizers.models import BPE
+from transformers import (
+    GenerationConfig,
+    GenerationMixin,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerFast,
+)
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from s3e import Options, Reasoning
+from s3e.backends.backend import DEFAULT_MAX_REPLY_TOKENS, VLMOutput
+from s3e.backends.local import Row
+
+from backends.chat_templates import SWITCH_ON, renderer
 from backends.decoding_cases import DECODING_CASES
 from backends.test_contract import BackendContract
+
+
+def _processor():
+    """A mocked processor whose chat template renders text."""
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "prompt"
+    return processor
 
 
 class TestHuggingFaceVLMMocked:
@@ -41,7 +62,7 @@ class TestHuggingFaceVLMMocked:
         mock_model.device = torch.device("cpu")
         mock_model.config.is_encoder_decoder = False
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
 
         if input_ids is None:
@@ -183,7 +204,7 @@ class TestHuggingFaceVLMMocked:
         mock_model.device = torch.device("cpu")
 
         # Mock processor
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.return_value = "yes"
@@ -218,7 +239,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.side_effect = lambda idx: f"tok{idx}"
@@ -250,7 +271,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.side_effect = lambda idx: f"tok{idx}"
@@ -518,7 +539,7 @@ class TestHuggingFaceVLMMocked:
         mock_model.device = torch.device("cpu")
         mock_model.config.is_encoder_decoder = False
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.tokenizer.padding_side = "right"
 
@@ -671,7 +692,7 @@ class TestHuggingFaceVLMMocked:
 
         mock_model = MagicMock()
         mock_model_cls.from_pretrained.return_value = mock_model
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
 
         vocab = ["yes", "no", "dark", "blue"]
@@ -695,7 +716,7 @@ class TestHuggingFaceVLMMocked:
 
         mock_model = MagicMock()
         mock_model_cls.from_pretrained.return_value = mock_model
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
 
         vlm = HuggingFaceVLM("test/model")
@@ -716,7 +737,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.return_value = "yes"
@@ -762,7 +783,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.return_value = "yes"
@@ -791,7 +812,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_processor.decode.return_value = "yes"
@@ -814,7 +835,7 @@ class TestHuggingFaceVLMMocked:
         mock_model_cls.from_pretrained.return_value = mock_model
         mock_model.device = torch.device("cpu")
 
-        mock_processor = MagicMock()
+        mock_processor = _processor()
         mock_proc_cls.from_pretrained.return_value = mock_processor
         mock_processor.return_value = {"input_ids": torch.ones(1, 5, dtype=torch.long)}
         mock_model.generate.side_effect = RuntimeError("CUDA out of memory")
@@ -887,6 +908,20 @@ class TestHuggingFaceVLMMocked:
 
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
+    def test_query_batch_generate_has_no_text_when_sequences_do_not_match_the_prompts(
+        self, mock_model_cls, mock_proc_cls
+    ):
+        vlm, mock_model, _ = self._make_mock_hf_components(
+            mock_model_cls, mock_proc_cls, input_ids=torch.ones(2, 3, dtype=torch.long)
+        )
+        mock_model.generate.return_value = torch.ones(3, 5, dtype=torch.long)
+
+        results = vlm.query_batch([], ["q1", "q2"], generate=True)
+
+        assert [result.text for result in results] == [None, None]
+
+    @patch("s3e.backends.huggingface.AutoProcessor")
+    @patch("s3e.backends.huggingface._AutoModelClass")
     def test_query_batch_generate_does_not_trim_encoder_decoder_outputs(
         self, mock_model_cls, mock_proc_cls
     ):
@@ -954,33 +989,69 @@ class TestHuggingFaceVLMDefaultDtype:
             HuggingFaceVLM("test/model")
         assert model_cls.from_pretrained.call_args.kwargs["dtype"] == expected
 
-# Vocabulary for the thinking tests: id -> decoded string.
-THINK_VOCAB = ["<pad>", "q", "x", "\n\n", "Yes", "No", "r", "<think>", "</think>"]
-THINK_START, THINK_END = 7, 8
+# Vocabulary for the reasoning tests: id -> decoded string.
+VOCAB = ["<pad>", "q", "r", "Yes", "No", "<think>", "</think>"]
+OPEN, SHUT = 5, 6
 
 
 def _logits_for(probs_by_id):
     """A logits row whose softmax puts ``probs_by_id`` on those ids."""
-    row = torch.full((len(THINK_VOCAB),), -30.0)
+    row = torch.full((len(VOCAB),), -30.0)
     for token_id, prob in probs_by_id.items():
         row[token_id] = math.log(prob)
     return row
 
 
-class TestHuggingFaceVLMThinking:
-    """Thinking blocks: detection, closing, thinking first, and text mode."""
+class _Reciter(PreTrainedModel, GenerationMixin):
+    """A model that writes the same tokens after any prompt, and counts them."""
 
-    def _make_vlm(self, mock_model_cls, mock_proc_cls, prompt_ids, forward_steps,
-                  generate=None, reads_enable_thinking=False, **vlm_kwargs):
-        """A mocked HuggingFaceVLM over ``THINK_VOCAB``.
+    def __init__(self, ids, vocab_size):
+        super().__init__(PretrainedConfig(num_hidden_layers=1, hidden_size=1, num_attention_heads=1))
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.ids, self.vocab_size, self.steps = ids, vocab_size, 0
 
-        ``prompt_ids`` is what the processor returns for every text;
-        ``forward_steps`` are the next-token distributions of successive
-        forward passes and logit-returning generations (one per call, at
-        every step), and the last one repeats.
-        ``generate`` is the side effect of ``model.generate``. With
-        ``reads_enable_thinking``, the chat template renders an open block
-        when ``enable_thinking`` is set.
+    def prepare_inputs_for_generation(self, input_ids, attention_mask=None, **kwargs):
+        return {"input_ids": input_ids}
+
+    def forward(self, input_ids, attention_mask=None, **kwargs):
+        written = torch.tensor([[self.ids[self.steps]]])
+        logits = torch.nn.functional.one_hot(written, self.vocab_size) * 9.0
+        self.steps += 1
+        return CausalLMOutputWithPast(logits=logits)
+
+
+def _reciting_vlm(written):
+    from s3e.backends.huggingface import HuggingFaceVLM
+
+    letters = Tokenizer(BPE({letter: i for i, letter in enumerate(string.printable)}, []))
+    letters.decoder = Fuse()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=letters, eos_token="<eos>", pad_token="<eos>")
+    tokenizer.add_tokens(["<think>", "</think>"])
+    processor = MagicMock(tokenizer=tokenizer, chat_template=None, **{
+        "apply_chat_template.return_value": "q",
+        "side_effect": lambda text, **kwargs: {"input_ids": tokenizer(text, return_tensors="pt")["input_ids"]},
+        "decode.side_effect": tokenizer.decode,
+        "batch_decode.side_effect": tokenizer.batch_decode,
+    })
+    reciter = _Reciter(tokenizer(written)["input_ids"], len(tokenizer))
+    with patch("s3e.backends.huggingface._AutoModelClass") as models, patch(
+        "s3e.backends.huggingface.AutoProcessor"
+    ) as processors:
+        models.from_pretrained.return_value = reciter
+        processors.from_pretrained.return_value = processor
+        return HuggingFaceVLM("test/model"), reciter
+
+
+class TestHuggingFaceVLMReasoning:
+    """The primitives the shared protocol (``s3e.backends.local``) runs on."""
+
+    def _make_vlm(self, mock_model_cls, mock_proc_cls, steps=({3: 1.0},), generate=None,
+                  template=None):
+        """A mocked HuggingFaceVLM over ``VOCAB``.
+
+        ``steps`` are the next-token distributions of successive forward passes (the
+        last repeats), and ``generate`` is the side effect of ``model.generate``. With a
+        ``template``, prompts are rendered by it.
         """
         from s3e.backends.huggingface import HuggingFaceVLM
 
@@ -990,700 +1061,134 @@ class TestHuggingFaceVLMThinking:
         model.config.is_encoder_decoder = False
         model.generation_config.eos_token_id = 0
         model.generation_config.pad_token_id = 0
-        steps = [_logits_for(probs) for probs in forward_steps]
-
-        def next_step():
-            return steps.pop(0) if len(steps) > 1 else steps[0]
-
+        remaining = [_logits_for(probs) for probs in steps]
         model.side_effect = lambda *a, **k: MagicMock(
-            logits=next_step().expand(*k["input_ids"].shape, -1)
+            logits=(remaining.pop(0) if len(remaining) > 1 else remaining[0]).expand(*k["input_ids"].shape, -1)
         )
-
-        def generate_output(**kwargs):
-            output = generate(**kwargs)
-            if not (kwargs.get("output_logits") and isinstance(output, torch.Tensor)):
-                return output
-            step = next_step().expand(len(output), -1)
-            return SimpleNamespace(sequences=output, logits=(step,) * output.shape[1])
-
-        if generate is not None:
-            model.generate.side_effect = generate_output
+        model.generate.side_effect = generate
 
         processor = MagicMock()
         mock_proc_cls.from_pretrained.return_value = processor
-        processor.return_value = {"input_ids": torch.tensor([prompt_ids])}
-        def render(messages, **kwargs):
-            text = f"chat:{messages[-1]['content'][-1]['text']}"
-            if reads_enable_thinking:
-                text += "<think>\n" if kwargs.get("enable_thinking") else "<think>\n\n</think>\n\n"
-            return text
-
-        processor.apply_chat_template.side_effect = render
-        processor.batch_decode.side_effect = lambda seqs, **kwargs: [
-            THINK_VOCAB[int(seq[0])] for seq in seqs
-        ]
+        processor.return_value = {"input_ids": torch.tensor([[1, 2]])}
+        processor.chat_template = template
+        render = renderer(template) if template else None
+        processor.apply_chat_template.side_effect = lambda messages, add_generation_prompt, tokenize, **variables: (
+            render(messages, add_generation_prompt, variables) if render
+            else f"chat:{messages[-1]['content'][-1]['text']}"
+        )
         processor.decode.side_effect = lambda ids, skip_special_tokens=False: "".join(
-            THINK_VOCAB[int(i)]
-            for i in ids
-            if not (skip_special_tokens and int(i) == 0)
+            VOCAB[int(i)] for i in ids if not (skip_special_tokens and int(i) in (0, OPEN, SHUT))
         )
-        tokenizer = processor.tokenizer
-        tokenizer.encode.side_effect = lambda text, add_special_tokens=False: (
-            [THINK_VOCAB.index(text)] if text in THINK_VOCAB else [1, 2]
-        )
-        tokenizer.decode.side_effect = lambda ids: "".join(THINK_VOCAB[i] for i in ids)
-
-        vlm = HuggingFaceVLM("test/model", **vlm_kwargs)
-        return vlm, model, processor
+        processor.batch_decode.side_effect = lambda seqs, **kwargs: [
+            processor.decode(seq, **kwargs) for seq in seqs
+        ]
+        processor.tokenizer.encode.side_effect = lambda text, add_special_tokens=False: [VOCAB.index(text)]
+        return HuggingFaceVLM("test/model"), model, processor
 
     @staticmethod
-    def _separator_then_answer(prompt_ids):
-        """generate() output of the separator pass: "\\n\\n", then "Yes"."""
-        return torch.tensor([prompt_ids + [3, 4]])
-
-    def _texts_sent_to_processor(self, processor):
+    def _texts(processor):
         return [c.kwargs["text"] for c in processor.call_args_list]
 
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_open_prompt_is_closed_and_answer_read_after_block(
-        self, mock_model_cls, mock_proc_cls
+    def test_rendering_reads_nothing(self, mock_model_cls, mock_proc_cls):
+        vlm, model, processor = self._make_vlm(mock_model_cls, mock_proc_cls)
+        [row] = vlm._start([], ["q"], "sys", {"enable_reasoning": True}, "render", None, None, {})
+        assert row.text == "chat:q"
+        assert processor.apply_chat_template.call_args.kwargs["enable_reasoning"] is True
+        processor.assert_not_called()
+        model.assert_not_called()
+
+    @pytest.mark.parametrize("top, opened", [(OPEN, True), (3, False)])
+    @patch("s3e.backends.huggingface.AutoProcessor")
+    @patch("s3e.backends.huggingface._AutoModelClass")
+    def test_scoring_marks_a_row_whose_likeliest_token_opens_reasoning(
+        self, mock_model_cls, mock_proc_cls, top, opened
     ):
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
+        vlm, _, _ = self._make_vlm(mock_model_cls, mock_proc_cls, steps=[{top: 0.6, 4: 0.4}])
+        [row] = vlm._start([], ["q"], None, {}, "score", "<think>", ["Yes", "No"], {})
+        assert row.opened is opened
+        assert row.output.token_probs == pytest.approx({"Yes": 0.6 if top == 3 else 0.0, "No": 0.4}, abs=1e-6)
 
-        prompt_ids = [1, THINK_START]
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 0.9, 4: 0.05, 5: 0.05}, {4: 0.8, 5: 0.2}],
-            generate=lambda **kwargs: self._separator_then_answer(prompt_ids),
-        )
+    @pytest.mark.parametrize("written, kwargs, opened, reply, steps", [
+        ("<think>r</think>Yes", {}, True, "<think>", 1),  # no more than the tag is needed
+        ("Yes<eos>rr", {}, False, "Yes", 4),
+        ("Yes. No", {"stop_strings": "."}, False, "Yes.", 4),
+        ("Yes. No", {"generation_config": GenerationConfig(stop_strings=["."], max_new_tokens=9)}, False, "Yes.", 4),
+    ], ids=["reasoning", "answer", "callers-stop", "configured-stop"])
+    def test_generate_ends_a_reply_where_it_should(self, written, kwargs, opened, reply, steps):
+        """Over the library's own ``generate()`` and tokenizer, with a model that recites ``written``."""
+        vlm, model = _reciting_vlm(written)
+        if kwargs:
+            kwargs = {**kwargs, "tokenizer": vlm._tokenizer()}
+        [row] = vlm._start([], ["q"], None, {}, "generate", "<think>", None, kwargs)
+        assert (row.opened, row.output.text, model.steps) == (opened, reply, steps)
 
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.token_probs == pytest.approx({"Yes": 0.8, "No": 0.2}, abs=1e-6)
-        assert result.argmax_in_interest is True
-        assert result.reasoning == ""
-        assert self._texts_sent_to_processor(processor)[-1] == "chat:q</think>"
-        assert model.generate.call_args.kwargs["max_new_tokens"] == MAX_SEPARATOR_TOKENS
-        assert model.generate.call_args.kwargs["do_sample"] is False
-        assert model.generate.call_args.kwargs["return_dict_in_generate"] is True
-        # An explicit pad id keeps generate() from logging that it picks one.
-        assert model.generate.call_args.kwargs["pad_token_id"] == 0
-        assert model.call_args.kwargs["logits_to_keep"] == 1
-
+    @pytest.mark.parametrize("generated, raw, stopped, cut", [
+        ([2, 2, SHUT], "rr", True, False),
+        ([2, 2, 2], "rrr", False, True),  # the budget ran out
+        ([2, 2, 0], "rr", False, False),  # ended on its own
+    ])
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_model_opening_a_block_gets_a_whole_empty_block(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        prompt_ids = [1, 2]
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{THINK_START: 0.9, 4: 0.1}, {4: 0.3, 5: 0.7}],
-            generate=lambda **kwargs: self._separator_then_answer(prompt_ids),
-        )
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.token_probs == pytest.approx({"Yes": 0.3, "No": 0.7}, abs=1e-6)
-        assert self._texts_sent_to_processor(processor)[-1] == "chat:q<think>\n\n</think>"
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_separator_search_stops_each_row_at_its_answer(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        """No greedy steps are spent past the first non-whitespace token."""
-        prompt_ids = [1, THINK_START]
-        vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 1.0}, {4: 0.6, 5: 0.4}],
-            generate=lambda **kwargs: self._separator_then_answer(prompt_ids),
-        )
-
-        vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        (criterion,) = model.generate.call_args.kwargs["stopping_criteria"]
-        last_tokens = torch.tensor([[1, 3], [1, 4], [1, THINK_END]])  # "\n\n", "Yes", "</think>"
-        assert criterion(last_tokens, scores=None).tolist() == [False, True, True]
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_rows_without_a_block_are_untouched(self, mock_model_cls, mock_proc_cls):
-        vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, 2],
-            forward_steps=[{4: 0.6, 5: 0.4}],
-        )
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.token_probs == pytest.approx({"Yes": 0.6, "No": 0.4}, abs=1e-6)
-        assert result.reasoning is None
-        assert result.thinking_truncated is None
-        model.generate.assert_not_called()
-        assert model.call_count == 1
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_delimiters_none_turns_handling_off(self, mock_model_cls, mock_proc_cls):
-        vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, THINK_START],
-            forward_steps=[{6: 0.9, 4: 0.1}],
-            thinking_delimiters=None,
-        )
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert vlm.thinking_delimiters is None
-        assert result.reasoning is None
-        assert result.argmax_in_interest is False
-        model.generate.assert_not_called()
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @pytest.mark.parametrize(
-        "generated, notice, continuation, reasoning, truncated",
-        [
-            ([6, 6, THINK_END], None, "chat:qrr</think>", "rr", False),
-            ([6, 6, 6], None, "chat:qrrr\n</think>", "rrr", True),  # budget ran out
-            ([6, 6, 0], None, "chat:qrr\n</think>", "rr", False),  # stopped on EOS
-            # The notice goes only into a block the budget cut off ...
-            ([6, 6, 6], "CUT", "chat:qrrr\nCUT\n</think>", "rrr", True),
-            # ... not into one the model closed, or ended with EOS.
-            ([6, 6, THINK_END], "CUT", "chat:qrr</think>", "rr", False),
-            ([6, 6, 0], "CUT", "chat:qrr\n</think>", "rr", False),
-        ],
-    )
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_think_mode_generates_reasoning_then_scores(
-        self, mock_model_cls, mock_proc_cls, generated, notice, continuation,
-        reasoning, truncated,
-    ):
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        prompt_ids = [1, THINK_START]
-
-        def generate(**kwargs):
-            if kwargs["max_new_tokens"] == MAX_SEPARATOR_TOKENS:
-                return self._separator_then_answer(prompt_ids)
-            return torch.tensor([prompt_ids + generated])
-
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 1.0}, {4: 0.9, 5: 0.1}],
-            generate=generate,
-            thinking=True,
-            max_thinking_tokens=3,
-            thinking_truncation_notice=notice,
-        )
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        think_call = model.generate.call_args_list[0].kwargs
-        assert think_call["max_new_tokens"] == 3
-        assert think_call["eos_token_id"] == [THINK_END, 0]
-        assert think_call["pad_token_id"] == 0
-        assert self._texts_sent_to_processor(processor)[-1] == continuation
-        assert result.reasoning == reasoning  # never the notice
-        assert result.thinking_truncated is truncated
-        assert result.token_probs == pytest.approx({"Yes": 0.9, "No": 0.1}, abs=1e-6)
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_think_mode_cuts_a_row_at_its_end_of_sequence(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        """Without a pad id, generate() pads finished rows with the first
-        stop id, the closing delimiter; a row that ended on EOS is cut there
-        and closed, not continued through the EOS."""
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        prompt_ids = [1, THINK_START]
-
-        def generate(**kwargs):
-            if kwargs["max_new_tokens"] == MAX_SEPARATOR_TOKENS:
-                return self._separator_then_answer(prompt_ids)
-            return torch.tensor([prompt_ids + [6, 0, THINK_END]])
-
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 1.0}, {4: 0.9, 5: 0.1}],
-            generate=generate,
-            thinking=True,
-        )
-        model.generation_config.pad_token_id = None
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert model.generate.call_args_list[0].kwargs["pad_token_id"] == 0
-        assert self._texts_sent_to_processor(processor)[-1] == "chat:qr\n</think>"
-        assert result.reasoning == "r"
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_think_mode_opens_the_block_the_model_was_about_to_open(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        prompt_ids = [1, 2]
-
-        def generate(**kwargs):
-            if kwargs["max_new_tokens"] == MAX_SEPARATOR_TOKENS:
-                return self._separator_then_answer(prompt_ids)
-            return torch.tensor([prompt_ids + [6, THINK_END]])
-
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{THINK_START: 0.6, 4: 0.4}, {4: 0.9, 5: 0.1}],
-            generate=generate,
-            thinking=True,
-        )
-
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert self._texts_sent_to_processor(processor)[1:3] == [
-            "chat:q<think>",
-            "chat:q<think>r</think>",
-        ]
-        assert result.reasoning == "r"
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_each_row_is_read_at_its_first_non_whitespace_step(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        """A row of whitespace alone never reached an answer, so it has none."""
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        sequences = torch.tensor([
-            [1, THINK_START, 4] + [0] * (MAX_SEPARATOR_TOKENS - 1),  # "Yes" at once
-            [1, THINK_START, 3, 5] + [0] * (MAX_SEPARATOR_TOKENS - 2),  # "\n\n", then "No"
-            [1, THINK_START] + [3] * MAX_SEPARATOR_TOKENS,  # whitespace alone
-        ])
-        logits = tuple(
-            _logits_for({4: step / 10, 5: 1 - step / 10}).expand(3, -1)
-            for step in range(1, MAX_SEPARATOR_TOKENS + 1)
-        )
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, THINK_START],
-            forward_steps=[{6: 1.0}, {4: 0.7, 5: 0.3}],
-            generate=lambda **kwargs: SimpleNamespace(sequences=sequences, logits=logits),
-        )
-        processor.side_effect = lambda text, **kwargs: {"input_ids": torch.tensor(
-            [[1, THINK_START]] * (len(text) if isinstance(text, list) else 1)
-        )}
-
-        results = vlm.query_batch([], ["q"] * 3, interest_tokens=["Yes", "No"], use_cache=False)
-
-        assert [r.token_probs["Yes"] for r in results] == pytest.approx([0.1, 0.2, 0.0])
-        assert results[2].token_probs == {"Yes": 0.0, "No": 0.0}
-        assert results[2].argmax_in_interest is False
-        assert model.call_count == 1  # no forward pass after the separator call
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_beam_search_reads_the_answer_by_a_forward_pass(self, mock_model_cls, mock_proc_cls):
-        beams = SimpleNamespace(sequences=torch.tensor([[1, THINK_START, 4]]),
-                                logits=(_logits_for({5: 1.0}).expand(2, -1),))
-        vlm, model, _ = self._make_vlm(mock_model_cls, mock_proc_cls, prompt_ids=[1, THINK_START],
-                                       forward_steps=[{6: 1.0}, {4: 0.6, 5: 0.4}],
-                                       generate=lambda **kwargs: beams)
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"], num_beams=2, use_cache=False)
-        assert result.token_probs == pytest.approx({"Yes": 0.6, "No": 0.4}, abs=1e-6)
-        # The forward pass gets the query's kwargs; generate() does not get use_cache.
-        assert model.call_count == 2 and model.call_args.kwargs["use_cache"] is False
-        assert "use_cache" not in model.generate.call_args.kwargs
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_delimiter_in_the_users_text_opens_nothing(
-        self, mock_model_cls, mock_proc_cls
+    def test_reasoning_is_generated_up_to_the_stop_text_or_the_budget(
+        self, mock_model_cls, mock_proc_cls, generated, raw, stopped, cut
     ):
         vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[THINK_START, 1, 2],
-            forward_steps=[{4: 0.6, 5: 0.4}],
+            mock_model_cls, mock_proc_cls, generate=lambda **kw: torch.tensor([[1, 2, *generated]])
         )
+        [completion] = vlm._generate([], [Row("q")], {}, max_tokens=3, stop="</think>")
+        assert (completion.raw, completion.stopped, completion.cut) == (raw, stopped, cut)
+        call = model.generate.call_args.kwargs
+        assert (call["max_new_tokens"], call["pad_token_id"], call["stop_strings"]) == (3, 0, ["</think>"])
 
-        result = vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.reasoning is None
-        model.generate.assert_not_called()
-
+    @pytest.mark.parametrize("kwargs", [{}, {"max_tokens": 3, "stop": "</think>"}], ids=["reply", "reasoning"])
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_sequential_fallback_skips_each_rows_block(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        prompt_ids = [1, THINK_START]
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 1.0}, {4: 0.8, 5: 0.2}, {6: 1.0}, {4: 0.3, 5: 0.7}],
-            generate=lambda **kwargs: self._separator_then_answer(prompt_ids),
-        )
-        single_row = processor.return_value
-
-        def process(text, **kwargs):
-            if isinstance(text, list) and len(text) > 1:
-                raise ValueError("cannot batch")
-            return single_row
-
-        processor.side_effect = process
-
-        results = vlm.query_batch([], ["a", "b"], interest_tokens=["Yes", "No"])
-
-        assert [r.reasoning for r in results] == ["", ""]
-        assert results[0].token_probs == pytest.approx({"Yes": 0.8, "No": 0.2}, abs=1e-6)
-        assert results[1].token_probs == pytest.approx({"Yes": 0.3, "No": 0.7}, abs=1e-6)
-
-    @staticmethod
-    def _decode_whole_sequences(processor):
-        """batch_decode that decodes every id (special ones skipped)."""
-        processor.batch_decode.side_effect = lambda seqs, skip_special_tokens=False: [
-            "".join(
-                THINK_VOCAB[int(i)]
-                for i in seq
-                if not (skip_special_tokens and int(i) == 0)
-            )
-            for seq in seqs
-        ]
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @pytest.mark.parametrize(
-        "prompt_ids, first_reply, reasoning_ids, notice, sent, reasoning, truncated",
-        [
-            # The prompt opens the block: reason, then reply after it.
-            ([1, THINK_START], None, [6, THINK_END], None, "chat:qr</think>", "r", False),
-            # The budget (3) runs out: the block is closed for the model,
-            # with the notice when one is set.
-            ([1, THINK_START], None, [6, 6, 6], None, "chat:qrrr\n</think>", "rrr", True),
-            (
-                [1, THINK_START], None, [6, 6, 6], "CUT",
-                "chat:qrrr\nCUT\n</think>", "rrr", True,
-            ),
-            # The reply opens the block: it stops there, and the model
-            # reasons inside the block it opened.
-            ([1, 2], [THINK_START], [6, THINK_END], None, "chat:q<think>r</think>", "r", False),
-        ],
-    )
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_text_mode_reasons_then_replies(
-        self, mock_model_cls, mock_proc_cls, prompt_ids, first_reply, reasoning_ids,
-        notice, sent, reasoning, truncated,
-    ):
-        from s3e.backends.huggingface import _StopAtFirstToken
-
-        def generate(**kwargs):
-            if "eos_token_id" in kwargs:  # the reasoning pass
-                return torch.tensor([prompt_ids + reasoning_ids])
-            if any(
-                isinstance(c, _StopAtFirstToken) for c in kwargs.get("stopping_criteria") or []
-            ):
-                return torch.tensor([prompt_ids + first_reply])
-            return torch.tensor([prompt_ids + [3, 4, 0]])  # "\n\nYes", then padding
-
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{4: 1.0}],
-            generate=generate,
-            thinking=True,
-            max_thinking_tokens=3,
-            thinking_truncation_notice=notice,
-        )
-        self._decode_whole_sequences(processor)
-
-        result = vlm.query([], "q", generate=True, max_new_tokens=10)
-
-        assert (result.text, result.reasoning) == ("Yes", reasoning)
-        assert result.thinking_truncated is truncated
-        assert self._texts_sent_to_processor(processor)[-1] == sent
-        reasoning_call, reply_call = (
-            c.kwargs for c in model.generate.call_args_list[-2:]
-        )
-        # The budget bounds the reasoning, the caller's length the reply.
-        assert (reasoning_call["max_new_tokens"], reply_call["max_new_tokens"]) == (3, 10)
-        assert reasoning_call["do_sample"] is False
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_text_mode_batch_reasons_only_where_a_block_opens(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        """Rows keep their order: the first reasons, the second replied at once."""
-        from s3e.backends.huggingface import _StopAtFirstToken
-
-        def generate(**kwargs):
-            if "eos_token_id" in kwargs:
-                return torch.tensor([[1, 2, 6, THINK_END]])
-            if any(
-                isinstance(c, _StopAtFirstToken) for c in kwargs.get("stopping_criteria") or []
-            ):
-                return torch.tensor([[1, 2, THINK_START, 0], [1, 2, 5, 0]])
-            return torch.tensor([[1, 2, 3, 4]])
-
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, 2],
-            forward_steps=[{4: 1.0}],
-            generate=generate,
-            thinking=True,
-        )
-        self._decode_whole_sequences(processor)
-        # The batch has two rows; each later pass continues only the first.
-        processor.side_effect = lambda text, **kwargs: {
-            "input_ids": torch.tensor([[1, 2]] * (len(text) if isinstance(text, list) else 1))
-        }
-
-        results = vlm.query_batch([], ["q", "q"], generate=True)
-
-        assert [(r.text, r.reasoning, r.thinking_truncated) for r in results] == [
-            ("Yes", "r", False),
-            ("No", None, None),
-        ]
-
-    @pytest.mark.parametrize(
-        "prompt_ids, replies, sent, text, reasoning",
-        [
-            # The prompt opens the block: it is closed before generating.
-            ([1, THINK_START], [[4, 3]], "chat:q</think>", "Yes", ""),
-            # The reply opens one: it stops there and is generated again
-            # after a whole empty block.
-            ([1, 2], [[THINK_START], [5]], "chat:q<think>\n\n</think>", "No", ""),
-            ([1, 2], [[4, 3]], "chat:q", "Yes", None),  # no block
-        ],
-    )
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_text_mode_closes_blocks_when_thinking_is_off(
-        self, mock_model_cls, mock_proc_cls, prompt_ids, replies, sent, text, reasoning
-    ):
-        from s3e.backends.huggingface import _StopAtFirstToken
-
-        replies = list(replies)
-        vlm, model, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{4: 1.0}],
-            generate=lambda **kwargs: torch.tensor([prompt_ids + replies.pop(0)]),
-        )
-
-        result = vlm.query([], "q", generate=True, max_new_tokens=10)
-
-        assert (result.text, result.reasoning) == (text, reasoning)
-        last_sent = self._texts_sent_to_processor(processor)[-1]
-        assert (last_sent if isinstance(last_sent, str) else last_sent[0]) == sent
-        calls = [c.kwargs for c in model.generate.call_args_list]
-        assert all(call["max_new_tokens"] == 10 for call in calls)
-        # Only a prompt that leaves the block to the model stops its reply
-        # at an opening delimiter.
-        stops = [
-            any(isinstance(c, _StopAtFirstToken) for c in call.get("stopping_criteria") or [])
-            for call in calls
-        ]
-        assert stops[0] is (prompt_ids[-1] != THINK_START)
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_text_after_a_closed_block_keeps_its_trailing_text(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        """Only the separator goes, as after a template's own empty block."""
-        prompt_ids = [1, THINK_START]
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{4: 1.0}],
-            generate=lambda **kwargs: torch.tensor([prompt_ids + [3, 4, 3]]),
-        )
-        processor.batch_decode.side_effect = lambda seqs, **kwargs: [
-            "".join(THINK_VOCAB[int(i)] for i in seq) for seq in seqs
-        ]
-
-        result = vlm.query([], "q", generate=True, max_new_tokens=10)
-
-        assert (result.text, result.reasoning) == ("Yes\n\n", "")
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_text_mode_accepts_stopping_criteria_none(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        from s3e.backends.huggingface import _StopAtFirstToken
-
-        prompt_ids = [1, 2]
-        vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{4: 1.0}],
-            generate=lambda **kwargs: torch.tensor([prompt_ids + [4]]),
-        )
-
-        result = vlm.query([], "q", generate=True, stopping_criteria=None)
-
-        assert result.text == "Yes"
-        (criterion,) = model.generate.call_args.kwargs["stopping_criteria"]
-        assert isinstance(criterion, _StopAtFirstToken)
-
-    def test_stop_at_first_token_only_stops_the_first_step(self):
-        from s3e.backends.huggingface import _StopAtFirstToken
-
-        stop = _StopAtFirstToken(THINK_START, prompt_length=2)
-
-        assert stop(torch.tensor([[1, 2, THINK_START], [1, 2, 4]]), None).tolist() == [
-            True, False
-        ]
-        assert stop(torch.tensor([[1, 2, 4, THINK_START]]), None).tolist() == [False]
-
-    @pytest.mark.parametrize(
-        "vlm_kwargs, enable_thinking",
-        [
-            ({}, False),
-            ({"thinking": True}, True),
-            ({"chat_template_kwargs": {"enable_thinking": True}}, True),  # caller wins
-        ],
-    )
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_thinking_sets_the_templates_switch(
-        self, mock_model_cls, mock_proc_cls, vlm_kwargs, enable_thinking
-    ):
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, 2],
-            forward_steps=[{4: 1.0}],
-            reads_enable_thinking=True,
-            **vlm_kwargs,
-        )
-
-        vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert processor.apply_chat_template.call_args.kwargs["enable_thinking"] is enable_thinking
-        assert vlm.thinking_delimiters == "auto"  # as given, not the pairs tried
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_thinking_on_warns_without_a_way_to_think(self, mock_model_cls, mock_proc_cls):
-        with pytest.warns(UserWarning, match="no way to turn thinking on"):
-            self._make_vlm(
-                mock_model_cls, mock_proc_cls,
-                prompt_ids=[1, 2],
-                forward_steps=[{4: 1.0}],
-                thinking=True,
-            )
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_thinking_on_with_a_switch_is_silent(self, mock_model_cls, mock_proc_cls):
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            self._make_vlm(
-                mock_model_cls, mock_proc_cls,
-                prompt_ids=[1, 2],
-                forward_steps=[{4: 1.0}],
-                reads_enable_thinking=True,
-                thinking=True,
-            )
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_chat_template_kwargs_reach_the_template(
-        self, mock_model_cls, mock_proc_cls
-    ):
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, 2],
-            forward_steps=[{4: 1.0}],
-            chat_template_kwargs={"enable_thinking": False},
-        )
-
-        vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert processor.apply_chat_template.call_args.kwargs["enable_thinking"] is False
-
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_template_rejecting_its_kwargs_raises(self, mock_model_cls, mock_proc_cls):
-        """A prompt without the template would silently ignore the kwargs."""
-        vlm, _, processor = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=[1, 2],
-            forward_steps=[{4: 1.0}],
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        processor.apply_chat_template.side_effect = ValueError("template error")
-
-        with pytest.raises(ValueError, match="template error"):
-            vlm.query([], "q", interest_tokens=["Yes", "No"])
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"thinking": "think"},
-            {"thinking": True, "thinking_delimiters": None},
-            {"max_thinking_tokens": 0},
-            {"thinking_delimiters": ("<think>",)},
-            {"thinking_truncation_notice": ""},
-            {"thinking_truncation_notice": "cut</think>"},
-        ],
-    )
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_invalid_thinking_options_rejected_before_model_load(
-        self, mock_model_cls, mock_proc_cls, kwargs
-    ):
-        from s3e.backends.huggingface import HuggingFaceVLM
-
-        with pytest.raises(ValueError):
-            HuggingFaceVLM("test/model", **kwargs)
-
-        mock_model_cls.from_pretrained.assert_not_called()
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.huggingface.AutoProcessor")
-    @patch("s3e.backends.huggingface._AutoModelClass")
-    def test_generated_tokens_follow_the_query_decoding(self, mock_model_cls, mock_proc_cls):
-        """The caller's decoding, the library's length and stops; the read gets none."""
+    def test_generated_tokens_follow_the_query_decoding(self, mock_model_cls, mock_proc_cls, kwargs):
+        """The caller's decoding goes to every generation, and the read gets none."""
         from s3e.backends.huggingface import _DECODING_KEYS
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
 
-        prompt_ids = [1, THINK_START]
         vlm, model, _ = self._make_vlm(
-            mock_model_cls, mock_proc_cls,
-            prompt_ids=prompt_ids,
-            forward_steps=[{6: 1.0}, {4: 0.9, 5: 0.1}],
-            generate=lambda **kwargs: torch.tensor([prompt_ids + [6, THINK_END]]),
-            thinking=True,
-            max_thinking_tokens=3,
+            mock_model_cls, mock_proc_cls, generate=lambda **kw: torch.tensor([[1, 2, 3]])
         )
-
         decoding = {"temperature": 0.7, "top_p": 0.9, "min_p": 0.05, "num_beams": 1}
-        vlm.query([], "q", interest_tokens=["Yes", "No"], **decoding)
-        vlm.query([], "q", generate=True, max_new_tokens=5, **decoding)
+        vlm._generate([], [Row("q")], decoding, **kwargs)
+        vlm._score([], [Row("q")], None, decoding)
+        call = model.generate.call_args.kwargs
+        assert {k: call[k] for k in _DECODING_KEYS & call.keys()} == {**decoding, "do_sample": True, "top_k": 0}
+        assert not decoding.keys() & model.call_args.kwargs.keys()
 
-        think, separator, _, reply = calls = [c.kwargs for c in model.generate.call_args_list]
-        for call in calls:
-            assert {k: call[k] for k in _DECODING_KEYS & call.keys()} == {
-                **decoding, "do_sample": True, "top_k": 0
-            }
-        assert (think["max_new_tokens"], think["eos_token_id"]) == (3, [THINK_END, 0])
-        assert (separator["max_new_tokens"], reply["max_new_tokens"]) == (MAX_SEPARATOR_TOKENS, 5)
-        assert not any(decoding.keys() & c.kwargs.keys() for c in model.call_args_list)
+    @pytest.mark.parametrize("variables, error", [({}, None), ({"enable_reasoning": True}, ValueError)])
+    @patch("s3e.backends.huggingface.AutoProcessor")
+    @patch("s3e.backends.huggingface._AutoModelClass")
+    def test_a_template_that_rejects_a_request_for_reasoning_is_not_ignored(
+        self, mock_model_cls, mock_proc_cls, variables, error
+    ):
+        vlm, _, processor = self._make_vlm(mock_model_cls, mock_proc_cls)
+        processor.apply_chat_template.side_effect = ValueError("no template")
+        if error:
+            with pytest.raises(error):
+                vlm._render_prompt([], "q", "sys", variables)
+        else:
+            assert vlm._render_prompt([], "q", "sys", variables) == "sys\n\nq"
+
+    @pytest.mark.parametrize("generate", [False, True], ids=["scored", "generated"])
+    @patch("s3e.backends.huggingface.AutoProcessor")
+    @patch("s3e.backends.huggingface._AutoModelClass")
+    def test_reasoning_runs_on_a_chat_template(self, mock_model_cls, mock_proc_cls, generate):
+        """Options reach the template, the reasoning is generated, and the answer is read after it."""
+        vlm, model, processor = self._make_vlm(
+            mock_model_cls, mock_proc_cls, steps=[{3: 0.9, 4: 0.1}],
+            generate=lambda **kw: torch.tensor([[1, 2, 2, 2, SHUT]]) if "stop_strings" in kw
+            else torch.tensor([[1, 2, 3]]),
+            template=SWITCH_ON,
+        )
+        output = vlm.query([], "q", generate=generate, interest_tokens=["Yes", "No"],
+                           plan=vlm.prepare(Options("on")))
+        assert self._texts(processor)[-1] == "<|user|>q<|end|>\n<|assistant|><think>\nrr</think>\n\n"
+        assert (output.reasoning, output.reasoning_truncated) == ("rr", False)
+        assert output.text == "Yes" if generate else output.token_probs == pytest.approx({"Yes": 0.9, "No": 0.1})
 
 
 # A checkpoint generation config that would change every generated token.
@@ -1709,7 +1214,7 @@ class TestHuggingFaceVLMDecoding:
         ) as proc_cls:
             model_cls.from_pretrained.return_value = model
             proc_cls.from_pretrained.return_value = processor
-            return HuggingFaceVLM("test/model", thinking_delimiters=None)
+            return HuggingFaceVLM("test/model")
 
     @pytest.mark.parametrize("kwargs, expected", DECODING_CASES)
     def test_decoding_kwargs(self, kwargs, expected):
@@ -1848,80 +1353,61 @@ class TestHuggingFaceVLMIntegration:
 
 
 @pytest.mark.slow
-class TestHuggingFaceVLMThinkingIntegration:
-    """Thinking handling against a tiny random Qwen3.5.
+class TestHuggingFaceVLMReasoningIntegration:
+    """Reasoning options against a tiny random Qwen3.5.
 
-    Its chat template opens a ``<think>`` block by default, like the real
-    Qwen3.5-4B and larger. The weights are random, so the tests check the
-    mechanics (where the answer is read, what lands in ``reasoning``), not
-    the answers.
+    Its chat template opens a ``<think>`` block by default and has the switch
+    ``enable_thinking``, like the real Qwen3.5-4B and larger. The weights are
+    random, so the tests check the mechanics (what is requested, where the
+    answer is read, what lands in ``reasoning``), not the answers.
     """
 
-    TINY_THINKING_VLM_ID = (
+    TINY_REASONING_VLM_ID = (
         "onnx-internal-testing/tiny-random-Qwen3_5ForConditionalGeneration"
     )
+    ON = Options(Reasoning("on", budget=4))
 
-    def _backend(self, **kwargs):
+    @pytest.fixture(scope="class")
+    def backend(self):
         from s3e.backends.huggingface import HuggingFaceVLM
 
         return HuggingFaceVLM(
-            self.TINY_THINKING_VLM_ID,
-            device_map="cpu",
-            torch_dtype=torch.float32,
-            **kwargs,
+            self.TINY_REASONING_VLM_ID, device_map="cpu", torch_dtype=torch.float32
         )
 
     @pytest.fixture(scope="class")
     def image(self):
         return Image.new("RGB", (64, 64), color=(200, 30, 30))
 
-    def test_thinking_off_through_the_templates_switch(self, image):
-        backend = self._backend()
-
-        result = backend.query([image], "Is it red?", interest_tokens=["Yes", "No"])
-
-        assert backend.processor.apply_chat_template(
-            backend._build_messages([image], "Is it red?"),
-            add_generation_prompt=True,
-            tokenize=False,
-            **backend._template_kwargs(),
-        ).rstrip().endswith("</think>")
-        assert result.reasoning is None
-
-    def test_block_the_template_opens_is_closed(self, image):
-        backend = self._backend(chat_template_kwargs={"enable_thinking": True})
-
+    def test_off_asks_the_template_for_no_reasoning(self, backend, image):
+        plan = backend.prepare(Options())
         result = backend.query(
-            [image], "Is it red? Answer Yes or No.", interest_tokens=["Yes", "No"]
+            [image], "Is it red?", interest_tokens=["Yes", "No"], plan=plan
         )
 
-        assert result.reasoning == ""
-        assert set(result.token_probs) == {"Yes", "No"}
-        assert 0.0 <= sum(result.token_probs.values()) <= 1.0 + 1e-6
+        assert plan.variables == {"enable_thinking": False}
+        assert result.reasoning is None
 
-    def test_thinking_generates_reasoning(self, image):
-        backend = self._backend(thinking=True, max_thinking_tokens=4)
-
-        result = backend.query([image], "Is it red?", interest_tokens=["Yes", "No"])
+    def test_on_generates_reasoning(self, backend, image):
+        result = backend.query(
+            [image], "Is it red?", interest_tokens=["Yes", "No"], plan=backend.prepare(self.ON)
+        )
 
         assert isinstance(result.reasoning, str)
+        assert result.reasoning_truncated in (True, False)
         assert set(result.token_probs) == {"Yes", "No"}
 
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"chat_template_kwargs": {"enable_thinking": True}},  # blocks closed
-            {"thinking": True, "max_thinking_tokens": 4},
-        ],
-    )
-    def test_batched_rows_match_single_queries(self, image, kwargs):
-        """Thinking rows re-scored together, left-padded, match one by one."""
-        backend = self._backend(**kwargs)
+    @pytest.mark.parametrize("options", [Options(), ON], ids=["off", "on"])
+    def test_batched_rows_match_single_queries(self, backend, image, options):
+        """Rows re-scored together, left-padded, match one by one."""
+        plan = backend.prepare(options)
         prompts = ["Is it red?", "Is the block on the small table? Answer Yes or No."]
 
-        batched = backend.query_batch([image], prompts, interest_tokens=["Yes", "No"])
+        batched = backend.query_batch(
+            [image], prompts, interest_tokens=["Yes", "No"], plan=plan
+        )
         single = [
-            backend.query([image], prompt, interest_tokens=["Yes", "No"])
+            backend.query([image], prompt, interest_tokens=["Yes", "No"], plan=plan)
             for prompt in prompts
         ]
 
@@ -1931,23 +1417,15 @@ class TestHuggingFaceVLMThinkingIntegration:
                 single_row.token_probs, abs=1e-5
             )
 
-    def test_text_mode_replies_after_its_reasoning(self, image):
-        result = self._backend(thinking=True, max_thinking_tokens=4).query(
-            [image], "Is it red?", generate=True, max_new_tokens=6
-        )
-
-        assert isinstance(result.text, str)
-        assert result.reasoning
-
-    def test_text_mode_answers_after_a_closed_block(self, image):
-        backend = self._backend(chat_template_kwargs={"enable_thinking": True})
-
+    @pytest.mark.parametrize("options", [Options(), ON], ids=["off", "on"])
+    def test_text_mode_replies_after_its_reasoning(self, backend, image, options):
         result = backend.query(
-            [image], "Is it red?", generate=True, max_new_tokens=6, do_sample=False
+            [image], "Is it red?", generate=True, max_new_tokens=6, do_sample=False,
+            plan=backend.prepare(options),
         )
 
-        assert result.reasoning == ""
         assert isinstance(result.text, str)
+        assert (result.reasoning is None) == (options is not self.ON)
 
 
 @pytest.mark.slow

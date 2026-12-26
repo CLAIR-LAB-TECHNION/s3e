@@ -13,7 +13,18 @@ Query engine
 
 .. autoclass:: UnmatchedAnswerWarning
 
-.. autoclass:: ThinkingTruncatedWarning
+.. autoclass:: ReasoningWarning
+
+Options
+-------
+
+.. autoclass:: Options
+
+.. autoclass:: Reasoning
+
+.. autodata:: s3e.options.LEVELS
+
+.. autodata:: s3e.options.DEFAULT_REASONING_BUDGET
 
 Answer spaces
 -------------

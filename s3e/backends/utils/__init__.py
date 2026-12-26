@@ -5,6 +5,6 @@
 
 :mod:`.resolve` turns model-id strings into backends (re-exported as
 :func:`s3e.resolve_backend`), :mod:`.token_index` maps token strings to
-vocabulary ids, and :mod:`.thinking` detects and skips thinking blocks. None
+vocabulary ids, and :mod:`.conventions` reads chat templates. None
 of them imports an optional dependency.
 """

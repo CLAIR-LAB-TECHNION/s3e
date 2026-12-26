@@ -18,8 +18,11 @@ from PIL import Image
 
 torch = pytest.importorskip("torch", reason="torch not installed (s3e[hf])")
 
+from s3e import Options, Reasoning
 from s3e.backends.backend import DEFAULT_MAX_REPLY_TOKENS, VLMOutput
+from s3e.backends.local import Row
 
+from backends.chat_templates import SWITCH_ON, renderer
 from backends.decoding_cases import DECODING_CASES, Decoding
 from backends.test_contract import BackendContract
 
@@ -118,6 +121,7 @@ class TestVLLMBackendMocked:
         mock_llm_cls.return_value = mock_llm
         if tokenizer is not None:
             mock_llm.get_tokenizer.return_value = tokenizer
+        mock_llm.get_tokenizer.return_value.apply_chat_template.return_value = "prompt"
         with patch("torch.cuda.device_count", return_value=1):
             backend = VLLMBackend("test/model", num_logprobs=num_logprobs)
         return backend, mock_llm
@@ -664,38 +668,25 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-# Vocabulary for the thinking tests: id -> decoded string.
-THINK_VOCAB = ["<pad>", "q", "x", "\n\n", "Yes", "No", "r", "<think>", "</think>"]
-THINK_START, THINK_END = 7, 8
+# Vocabulary for the reasoning tests: id -> decoded string.
+VOCAB = ["<pad>", "q", "r", "Yes", "No", "<think>", "</think>", "YesNo"]
+OPEN, SHUT = 5, 6
 
 
-def _think_tokenizer(reads_enable_thinking=False, opens=False):
-    """A mock tokenizer over ``THINK_VOCAB`` with a chat template.
-
-    With ``reads_enable_thinking``, the template renders an open block when
-    ``enable_thinking`` is set; with ``opens``, it always opens one.
-    """
+def _tokenizer(template=None):
+    """A mock tokenizer over ``VOCAB``; with a ``template``, it renders prompts."""
     tokenizer = MagicMock()
-    tokenizer.__len__.return_value = len(THINK_VOCAB)
-    tokenizer.all_special_ids = [0]
-    tokenizer.encode.side_effect = lambda text, add_special_tokens=False: (
-        [THINK_VOCAB.index(text)] if text in THINK_VOCAB else [1, 2]
-    )
+    tokenizer.__len__.return_value = len(VOCAB)
+    tokenizer.chat_template = template
+    tokenizer.encode.side_effect = lambda text, add_special_tokens=True: [VOCAB.index(text)] if text else []
     tokenizer.decode.side_effect = lambda ids, skip_special_tokens=False: "".join(
-        THINK_VOCAB[i] for i in ids if not (skip_special_tokens and i == 0)
+        VOCAB[i] for i in ids if not (skip_special_tokens and i in (0, OPEN, SHUT))
     )
-    tokenizer.batch_decode.side_effect = lambda seqs, **kwargs: [
-        THINK_VOCAB[seq[0]] for seq in seqs
-    ]
-    def render(messages, **kwargs):
-        text = f"render:{messages[-1]['content'][-1]['text']}"
-        if reads_enable_thinking:
-            text += "<think>\n" if kwargs.get("enable_thinking") else "<think>\n\n</think>\n\n"
-        elif opens:
-            text += "<think>\n"
-        return text
-
-    tokenizer.apply_chat_template.side_effect = render
+    render = renderer(template) if template else None
+    tokenizer.apply_chat_template.side_effect = lambda messages, add_generation_prompt, tokenize, **variables: (
+        render(messages, add_generation_prompt, variables) if render
+        else f"render:{messages[-1]['content'][-1]['text']}"
+    )
     return tokenizer
 
 
@@ -708,7 +699,7 @@ def _step(probs_by_id):
     }
 
 
-def _request_output(prompt="chat:q", prompt_ids=(), token_ids=(), steps=(), text="",
+def _request_output(prompt="chat:q", prompt_ids=(1, 2), token_ids=(), steps=(), text="",
                     stop_reason=None, finish_reason="stop"):
     """A mock RequestOutput; ``prompt`` is the text LLM.chat rendered."""
     completion = MagicMock()
@@ -724,635 +715,198 @@ def _request_output(prompt="chat:q", prompt_ids=(), token_ids=(), steps=(), text
     return output
 
 
-def _separator_output(prompt_ids=(1, THINK_START, THINK_END)):
-    """Separator pass: greedy "\\n\\n", then the answer token.
-
-    Its default prompt ids extend the ``[1, ...]`` prompts ``LLM.chat``
-    returns in these tests, as the backend checks.
-    """
-    return _request_output(prompt_ids=prompt_ids, token_ids=[3, 4])
-
-
-def _readout_output(answer_probs):
-    """Readout pass: the one-token logprobs of the answer position."""
-    return _request_output(steps=[answer_probs])
-
-
-class TestVLLMBackendThinking:
-    """Thinking blocks: detection, closing, thinking first, and text mode."""
+class TestVLLMBackendReasoning:
+    """The primitives the shared protocol (``s3e.backends.local``) runs on."""
 
     @pytest.fixture(autouse=True)
     def _requires_vllm(self):
         pytest.importorskip("vllm", reason="vllm not installed (s3e[dev-gpu])")
 
-    def _make_backend(self, mock_llm_cls, tokenizer=None, **kwargs):
+    def _make_backend(self, mock_llm_cls, template=None):
         from s3e.backends.vllm import VLLMBackend
 
         mock_llm = MagicMock()
         mock_llm_cls.return_value = mock_llm
-        tokenizer = tokenizer or _think_tokenizer()
-        mock_llm.get_tokenizer.return_value = tokenizer
+        mock_llm.get_tokenizer.return_value = _tokenizer(template)
         with patch("torch.cuda.device_count", return_value=1):
-            backend = VLLMBackend("test/model", **kwargs)
-        # Forget the renderings that looked for a thinking switch.
-        tokenizer.apply_chat_template.reset_mock()
+            backend = VLLMBackend("test/model")
         return backend, mock_llm
 
     @staticmethod
     def _generated_prompts(mock_llm):
         """The prompt texts of every ``LLM.generate`` call, in order."""
-        return [
-            [prompt["prompt"] for prompt in call.args[0]]
-            for call in mock_llm.generate.call_args_list
-        ]
+        return [[prompt["prompt"] for prompt in call.args[0]] for call in mock_llm.generate.call_args_list]
 
+    @pytest.mark.parametrize("variables", [{}, {"enable_reasoning": True}])
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_open_prompt_is_closed_and_answer_read_after_block(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
+    def test_rendering_has_llm_chat_render_and_reads_nothing(self, mock_llm_cls, mock_sp_cls, variables):
         backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START], steps=[{6: 0.9, 4: 0.1}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.8, 5: 0.2})],
-        ]
+        mock_llm.chat.return_value = [_request_output()]
 
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
+        [row] = backend._start([], ["q"], "sys", variables, "render", None, None, {})
 
-        assert result.token_probs == pytest.approx({"Yes": 0.8, "No": 0.2})
-        assert result.argmax_in_interest is True
-        assert result.reasoning == ""
-        # Continues LLM.chat's own rendering; the tokenizer template is unused.
-        assert self._generated_prompts(mock_llm) == [
-            ["chat:q</think>"],
-            ["chat:q</think>\n\n"],
-        ]
-        mock_llm.get_tokenizer.return_value.apply_chat_template.assert_not_called()
-        separator_params, readout_params = (
-            c.kwargs for c in mock_sp_cls.call_args_list[-2:]
-        )
-        assert separator_params == {
-            "max_tokens": MAX_SEPARATOR_TOKENS, "temperature": 0.0
-        }
-        assert readout_params["max_tokens"] == 1
-        assert readout_params["logprobs"] == -1
+        assert (row.text, row.ids) == ("chat:q", [1, 2])
+        assert mock_llm.chat.call_args.kwargs == ({"chat_template_kwargs": variables} if variables else {})
+        assert mock_sp_cls.call_args.kwargs == {"max_tokens": 1, "temperature": 0.0}
 
+    @pytest.mark.parametrize("top, opened", [(OPEN, True), (3, False)])
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_model_opening_a_block_gets_a_whole_empty_block(
-        self, mock_llm_cls, mock_sp_cls
+    def test_scoring_marks_a_row_whose_likeliest_token_opens_reasoning(
+        self, mock_llm_cls, mock_sp_cls, top, opened
     ):
         backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{THINK_START: 0.9, 4: 0.1}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.3, 5: 0.7})],
-        ]
+        mock_llm.chat.return_value = [_request_output(steps=[{top: 0.6, 4: 0.4}])]
 
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
+        [row] = backend._start([], ["q"], None, {}, "score", "<think>", ["Yes", "No"], {})
 
-        assert result.token_probs == pytest.approx({"Yes": 0.3, "No": 0.7})
-        assert self._generated_prompts(mock_llm)[-1] == [
-            "chat:q<think>\n\n</think>\n\n"
-        ]
+        assert row.opened is opened
+        assert row.output.token_probs == pytest.approx({"Yes": 0.6 if top == 3 else 0.0, "No": 0.4})
 
+    @pytest.mark.parametrize("token_ids, opened", [([OPEN], True), ([2, OPEN], False), ([3], False)])
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_whitespace_alone_after_a_block_is_no_answer(self, mock_llm_cls, mock_sp_cls):
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START], steps=[{6: 0.9, 4: 0.1}])
-        ] * 2
-        mock_llm.generate.side_effect = [
-            [
-                _request_output(prompt_ids=[1, THINK_START, THINK_END],
-                                token_ids=[3] * MAX_SEPARATOR_TOKENS),
-                _separator_output(),
-            ],
-            [_readout_output({4: 0.1, 5: 0.1}), _readout_output({4: 0.8, 5: 0.2})],
-        ]
-
-        stuck, answered = backend.query_batch([], ["q", "q"], interest_tokens=["Yes", "No"])
-
-        assert stuck.token_probs == {"Yes": 0.0, "No": 0.0}
-        assert stuck.argmax_in_interest is False
-        assert stuck.reasoning == ""
-        assert answered.token_probs == pytest.approx({"Yes": 0.8, "No": 0.2})
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_rows_without_a_block_are_untouched(self, mock_llm_cls, mock_sp_cls):
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{4: 0.6, 5: 0.4}])
-        ]
-
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.token_probs == pytest.approx({"Yes": 0.6, "No": 0.4})
-        assert result.reasoning is None
-        mock_llm.generate.assert_not_called()
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_falls_back_to_the_tokenizer_template(self, mock_llm_cls, mock_sp_cls):
-        """Outputs without LLM.chat's rendering are re-rendered, with images."""
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt=None, prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.5, 5: 0.5})],
-        ]
-        image = Image.new("RGB", (8, 8))
-
-        backend.query([image], "q", interest_tokens=["Yes", "No"])
-
-        assert self._generated_prompts(mock_llm)[0] == ["render:q</think>"]
-        rendered = mock_llm.get_tokenizer.return_value.apply_chat_template.call_args
-        assert rendered.args[0][-1]["content"][0] == {"type": "image"}
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_images_travel_with_every_continuation(self, mock_llm_cls, mock_sp_cls):
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.5, 5: 0.5})],
-        ]
-        image = Image.new("RGB", (8, 8))
-
-        backend.query([image], "q", interest_tokens=["Yes", "No"])
-
-        for call in mock_llm.generate.call_args_list:
-            (prompt,) = call.args[0]
-            assert prompt["multi_modal_data"] == {"image": [image]}
-
-    @pytest.mark.parametrize(
-        "continuation_ids",
-        [
-            [1, 1, THINK_START, THINK_END],  # a second BOS
-            [2, THINK_START, THINK_END],  # another rendering
-            [],
-        ],
-    )
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_continuation_tokenized_differently_raises(
-        self, mock_llm_cls, mock_sp_cls, continuation_ids
-    ):
-        """The answer is never read from a prompt LLM.chat did not score."""
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output(prompt_ids=continuation_ids)],
-        ]
-
-        with pytest.raises(RuntimeError, match="LLM.chat scored"):
-            backend.query([], "q", interest_tokens=["Yes", "No"])
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_continuation_may_merge_the_last_prompt_token(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        """Appended text can merge with the prompt's last token ("\\n")."""
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START, 3], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output(prompt_ids=[1, THINK_START, 2, THINK_END])],
-            [_readout_output({4: 0.5, 5: 0.5})],
-        ]
-
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.reasoning == ""
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_delimiter_in_the_users_text_opens_nothing(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        """A ``<think>`` the prompt mentions, followed by more text, is ignored."""
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[THINK_START, 1, 2], steps=[{4: 0.6, 5: 0.4}])
-        ]
-
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert result.reasoning is None
-        assert result.token_probs == pytest.approx({"Yes": 0.6, "No": 0.4})
-        mock_llm.generate.assert_not_called()
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_fallback_renders_the_system_prompt_as_llm_chat_does(
-        self, mock_llm_cls, mock_sp_cls
+    def test_generating_marks_a_row_that_starts_with_the_opener(
+        self, mock_llm_cls, mock_sp_cls, token_ids, opened
     ):
         backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt=None, prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.5, 5: 0.5})],
-        ]
+        mock_llm.get_tokenizer.return_value.added_tokens_decoder = {OPEN: "<think>"}
+        mock_llm.chat.return_value = [_request_output(token_ids=token_ids, text="as is")]
 
-        backend.query([], "q", system_prompt="sys", interest_tokens=["Yes", "No"])
+        [row] = backend._start([], ["q"], None, {}, "generate", "<think>", None,
+                               {"stop": "END", "stop_token_ids": [4]})
 
-        chat_messages = mock_llm.chat.call_args.args[0][0]
-        rendered = mock_llm.get_tokenizer.return_value.apply_chat_template.call_args
-        assert rendered.args[0][0] == chat_messages[0] == {
-            "role": "system", "content": "sys"
-        }
+        assert (row.opened, row.output.text) == (opened, "as is")
+        params = mock_sp_cls.call_args.kwargs
+        assert (params["stop"], params["stop_token_ids"]) == ("END", [4, OPEN])
+        assert "skip_special_tokens" not in params
 
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @pytest.mark.parametrize(
-        "token_ids, stop_reason, finish_reason, notice, continuation, reasoning, truncated",
-        [
-            ([6, 6, THINK_END], THINK_END, "stop", "CUT", "chat:qrr</think>", "rr", False),
-            # The stop token left out of the ids.
-            ([6, 6], THINK_END, "stop", None, "chat:qrr</think>", "rr", False),
-            # The budget ran out; only then does the notice go in.
-            ([6, 6, 6], None, "length", None, "chat:qrrr\n</think>", "rrr", True),
-            ([6, 6, 6], None, "length", "CUT", "chat:qrrr\nCUT\n</think>", "rrr", True),
-            # Stopped on EOS.
-            ([6, 6, 0], None, "stop", "CUT", "chat:qrr\n</think>", "rr", False),
-        ],
-    )
-    @patch("s3e.backends.vllm.SamplingParams")
+    @pytest.mark.parametrize("output, raw, stopped, cut", [
+        (_request_output(token_ids=[2, 2], text="rr", stop_reason="</think>"), "rr", True, False),
+        (_request_output(token_ids=[2, 2, 2], text="rrr", finish_reason="length"), "rrr", False, True),
+        (_request_output(token_ids=[2, 2], text="rr"), "rr", False, False),  # ended on its own
+    ])
     @patch("s3e.backends.vllm.LLM")
-    def test_think_mode_generates_reasoning_then_scores(
-        self, mock_llm_cls, mock_sp_cls, token_ids, stop_reason, finish_reason,
-        notice, continuation, reasoning, truncated,
-    ):
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, thinking=True, max_thinking_tokens=3,
-            thinking_truncation_notice=notice,
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [
-                _request_output(
-                    token_ids=token_ids, stop_reason=stop_reason,
-                    finish_reason=finish_reason,
-                )
-            ],
-            [_separator_output()],
-            [_readout_output({4: 0.9, 5: 0.1})],
-        ]
+    def test_reasoning_is_generated_up_to_the_stop_text_or_the_budget(self, mock_llm_cls, output, raw, stopped, cut):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        mock_llm.generate.return_value = [output]
 
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
+        [completion] = backend._generate([], [Row("chat:q", [1, 2])], {}, max_tokens=3, stop="</think>")
 
-        assert self._generated_prompts(mock_llm) == [
-            ["chat:q"],
-            [continuation],
-            [continuation + "\n\n"],
-        ]
-        think_params = [
-            c.kwargs for c in mock_sp_cls.call_args_list if "stop_token_ids" in c.kwargs
-        ]
-        assert think_params == [
-            {"max_tokens": 3, "temperature": 0.0, "stop_token_ids": [THINK_END]}
-        ]
-        assert result.reasoning == reasoning  # never the notice
-        assert result.thinking_truncated is truncated
-        assert result.token_probs == pytest.approx({"Yes": 0.9, "No": 0.1})
+        assert (completion.raw, completion.stopped, completion.cut) == (raw, stopped, cut)
+        params = mock_llm.generate.call_args.args[1]
+        assert (params.max_tokens, params.stop, params.skip_special_tokens) == (3, ["</think>"], False)
 
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @pytest.mark.parametrize(
-        "kwargs, expected", [*DECODING_CASES, ({"temperature": 0.6, "seed": 3}, Decoding(0.6))]
-    )
+    @pytest.mark.parametrize("kwargs, expected", [*DECODING_CASES, ({"temperature": 0.6, "seed": 3}, Decoding(0.6))])
     @patch("s3e.backends.vllm.LLM")
-    def test_reasoning_and_separator_follow_the_query_decoding(
-        self, mock_llm_cls, kwargs, expected
-    ):
+    def test_reasoning_follows_the_query_decoding(self, mock_llm_cls, kwargs, expected):
         """Real SamplingParams: the caller's decoding, the library's length and stops."""
-        from s3e.backends.utils.thinking import MAX_SEPARATOR_TOKENS
-
-        backend, mock_llm = self._make_backend(mock_llm_cls, thinking=True, max_thinking_tokens=3)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_request_output(token_ids=[6, THINK_END], stop_reason=THINK_END)],
-            [_separator_output()],
-            [_readout_output({4: 0.9, 5: 0.1})],
-        ]
-
-        backend.query([], "q", interest_tokens=["Yes", "No"], **kwargs)
-
-        think, separator, _ = (c.args[1] for c in mock_llm.generate.call_args_list)
-        for params in (think, separator):
-            assert (params.temperature, params.repetition_penalty, params.seed) == (
-                expected.temperature, expected.repetition_penalty, kwargs.get("seed")
-            )
-            if expected.temperature > 0:
-                assert params.top_p == expected.top_p
-                assert params.top_k in ((expected.top_k,) if expected.top_k else (0, -1))
-        assert (think.max_tokens, think.stop_token_ids) == (3, [THINK_END])
-        assert (separator.max_tokens, separator.stop_token_ids) == (MAX_SEPARATOR_TOKENS, [])
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_think_mode_opens_the_block_the_model_was_about_to_open(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        """Reasoning is generated inside the block, whatever generate()'s
-        first token would have been."""
-        backend, mock_llm = self._make_backend(mock_llm_cls, thinking=True)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{THINK_START: 0.6, 4: 0.4}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_request_output(token_ids=[6, THINK_END], stop_reason=THINK_END)],
-            [_separator_output()],
-            [_readout_output({4: 0.9, 5: 0.1})],
-        ]
-
-        result = backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert self._generated_prompts(mock_llm)[:2] == [
-            ["chat:q<think>"],
-            ["chat:q<think>r</think>"],
-        ]
-        assert result.reasoning == "r"
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_text_mode_reasons_where_the_reply_opens_a_block(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        """A reply that opens a block stops there; the model reasons inside
-        it, and the reply is generated after the closed block. Other replies
-        are kept."""
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, thinking=True, max_thinking_tokens=3
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], token_ids=[THINK_START]),
-            _request_output(prompt_ids=[1, 2], token_ids=[4], text="Yes"),
-        ]
-        mock_llm.generate.side_effect = [
-            [_request_output(token_ids=[6, THINK_END], stop_reason=THINK_END)],
-            [
-                _request_output(
-                    prompt_ids=[1, 2, THINK_START, 6, THINK_END], text="\n\nNo"
-                )
-            ],
-        ]
-
-        results = backend.query_batch([], ["q", "q"], generate=True, max_tokens=5)
-
-        assert [(r.text, r.reasoning, r.thinking_truncated) for r in results] == [
-            ("No", "r", False),
-            ("Yes", None, None),
-        ]
-        assert self._generated_prompts(mock_llm) == [
-            ["chat:q<think>"],
-            ["chat:q<think>r</think>"],
-        ]
-        # The budget bounds the reasoning, the caller's length the reply.
-        params = [c.kwargs for c in mock_sp_cls.call_args_list]
-        assert {"max_tokens": 5, "temperature": 0.0, "stop_token_ids": [THINK_START]} in params
-        assert {"max_tokens": 3, "temperature": 0.0, "stop_token_ids": [THINK_END]} in params
-        assert {"max_tokens": 5, "temperature": 0.0} in params  # the reply
-
-    @pytest.mark.parametrize(
-        "notice, sent",
-        [
-            (None, "chat:q<think>\nrrr\n</think>"),
-            ("CUT", "chat:q<think>\nrrr\nCUT\n</think>"),
-        ],
-    )
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_text_mode_replies_after_a_block_the_budget_closed(
-        self, mock_llm_cls, mock_sp_cls, notice, sent
-    ):
-        """LLM.chat only renders when the template opens the block."""
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, tokenizer=_think_tokenizer(opens=True), thinking=True,
-            max_thinking_tokens=3, thinking_truncation_notice=notice,
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt="chat:q<think>\n", prompt_ids=[1, THINK_START])
-        ]
-        mock_llm.generate.side_effect = [
-            [_request_output(token_ids=[6, 6, 6], finish_reason="length")],
-            [_request_output(prompt_ids=[1, THINK_START, 6], text="\n\nYes")],
-        ]
-
-        result = backend.query([], "q", generate=True)
-
-        assert (result.text, result.reasoning, result.thinking_truncated) == (
-            "Yes", "rrr", True
-        )
-        assert self._generated_prompts(mock_llm) == [["chat:q<think>\n"], [sent]]
-        sampling = [c.kwargs for c in mock_sp_cls.call_args_list]
-        assert {"max_tokens": 1, "temperature": 0.0} in sampling  # the render-only chat
-
-    @pytest.mark.filterwarnings("ignore:thinking=True found no way")
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_text_mode_reply_continuation_tokenized_differently_raises(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        backend, mock_llm = self._make_backend(mock_llm_cls, thinking=True)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], token_ids=[THINK_START]),
-        ]
-        mock_llm.generate.side_effect = [
-            [_request_output(token_ids=[6, THINK_END], stop_reason=THINK_END)],
-            [_request_output(prompt_ids=[2, 2, THINK_START], text="Yes")],
-        ]
-
-        with pytest.raises(RuntimeError, match="LLM.chat scored"):
-            backend.query([], "q", generate=True)
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_text_mode_continues_after_a_block_the_template_opens(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        """LLM.chat only renders; the reply is generated after the closed block."""
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, tokenizer=_think_tokenizer(opens=True)
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt="chat:q<think>\n", prompt_ids=[1, THINK_START])
-        ]
-        mock_llm.generate.return_value = [
-            _request_output(prompt_ids=[1, THINK_START, THINK_END], text="\n\nYes\n")
-        ]
-
-        result = backend.query([], "q", generate=True, max_tokens=5)
-
-        # Only the separator goes, as after a template's own empty block.
-        assert (result.text, result.reasoning) == ("Yes\n", "")
-        assert self._generated_prompts(mock_llm) == [["chat:q<think>\n\n</think>"]]
-        sampling = [c.kwargs for c in mock_sp_cls.call_args_list]
-        assert {"max_tokens": 1, "temperature": 0.0} in sampling  # the render-only chat
-        assert {"max_tokens": 5, "temperature": 0.0} in sampling  # the reply
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_text_mode_regenerates_a_reply_that_opens_a_block(
-        self, mock_llm_cls, mock_sp_cls
-    ):
         backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], token_ids=[THINK_START]),
-            _request_output(prompt_ids=[1, 2], token_ids=[4], text="Yes"),
-        ]
-        mock_llm.generate.return_value = [
-            _request_output(prompt_ids=[1, 2, THINK_START, 3, THINK_END], text="\n\nNo")
-        ]
+        mock_llm.generate.return_value = [_request_output(token_ids=[2])]
 
-        results = backend.query_batch([], ["q", "q"], generate=True)
+        backend._generate([], [Row("chat:q", [1, 2])], kwargs, max_tokens=3, stop="</think>")
 
-        assert [(r.text, r.reasoning) for r in results] == [("No", ""), ("Yes", None)]
-        assert self._generated_prompts(mock_llm) == [["chat:q<think>\n\n</think>"]]
-        assert any(
-            c.kwargs.get("stop_token_ids") == [THINK_START]
-            for c in mock_sp_cls.call_args_list
+        params = mock_llm.generate.call_args.args[1]
+        assert (params.temperature, params.repetition_penalty, params.seed) == (
+            expected.temperature, expected.repetition_penalty, kwargs.get("seed")
         )
+        if expected.temperature > 0:
+            assert params.top_p == expected.top_p
+            assert params.top_k in ((expected.top_k,) if expected.top_k else (0, -1))
 
-    @pytest.mark.parametrize(
-        "kwargs, enable_thinking",
-        [({}, False), ({"thinking": True}, True)],
-    )
-    @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_thinking_sets_the_templates_switch(
-        self, mock_llm_cls, mock_sp_cls, kwargs, enable_thinking
-    ):
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, tokenizer=_think_tokenizer(reads_enable_thinking=True), **kwargs
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{4: 1.0}])
+    def test_a_continuation_is_the_rows_text_with_its_images(self, mock_llm_cls):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        mock_llm.generate.return_value = [_request_output()]
+        image = Image.new("RGB", (8, 8))
+
+        backend._generate([image], [Row("chat:q", [1, 2])], {})
+
+        assert mock_llm.generate.call_args.args[0] == [
+            {"prompt": "chat:q", "multi_modal_data": {"image": [image]}}
         ]
 
-        backend.query([], "q", interest_tokens=["Yes", "No"])
+    @patch("s3e.backends.vllm.LLM")
+    def test_a_tokenizer_without_a_template_or_added_tokens_still_answers(self, mock_llm_cls):
+        backend, mock_llm = self._make_backend(mock_llm_cls, SWITCH_ON)
+        tokenizer = mock_llm.get_tokenizer.return_value
+        tokenizer.chat_template = None
+        del tokenizer.added_tokens_decoder
+        tokenizer.apply_chat_template.side_effect = ValueError("no chat template")
+        mock_llm.chat.return_value = [_request_output(prompt=None, text="Yes")]
 
-        assert mock_llm.chat.call_args.kwargs == {
-            "chat_template_kwargs": {"enable_thinking": enable_thinking}
-        }
+        assert backend.query([], "q", generate=True).text == "Yes"
+        with pytest.raises(ValueError, match="no chat template.*tokenizer_mode='hf'"):
+            backend.prepare(Options("on"))
+
+    @patch("s3e.backends.vllm.LLM")
+    def test_a_bos_token_the_tokenizer_adds_is_not_sent_twice(self, mock_llm_cls):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        tokenizer = mock_llm.get_tokenizer.return_value
+        tokenizer.encode.side_effect = lambda text, add_special_tokens=True: [0] if not text else [1]
+        tokenizer.decode.side_effect = lambda ids, **kwargs: "".join(VOCAB[i] for i in ids)
+        mock_llm.generate.return_value = [_request_output()]
+
+        backend._generate([], [Row("<pad>chat:q", [1, 2])], {})
+
+        assert mock_llm.generate.call_args.args[0] == [{"prompt": "chat:q"}]
+
+    @pytest.mark.parametrize("ids, error", [
+        ([1, 2, 3, 4], None),
+        ([1, 2, 7], None),  # appended text may merge with the last prompt token
+        ([1, 2, 4], "LLM.chat scored"),  # that token's text is gone
+        ([1, 1, 2, 3], "LLM.chat scored"),  # a second BOS
+        ([2, 2, 3], "LLM.chat scored"),  # another rendering
+        ([], "LLM.chat scored"),
+    ])
+    @patch("s3e.backends.vllm.LLM")
+    def test_the_answer_is_never_read_from_a_prompt_llm_chat_did_not_score(self, mock_llm_cls, ids, error):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        mock_llm.generate.return_value = [_request_output(prompt_ids=ids, steps=[{3: 1.0}])]
+        rows = [Row("chat:q", [1, 2, 3])]
+
+        if error:
+            with pytest.raises(RuntimeError, match=error):
+                backend._score([], rows, ["Yes"], {})
+        else:
+            assert backend._score([], rows, ["Yes"], {})[0].token_probs == pytest.approx({"Yes": 1.0})
 
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_text_only_template_switch_is_found(self, mock_llm_cls, mock_sp_cls):
-        """A template that takes string content (Seed-OSS) is probed with it."""
-        tokenizer = _think_tokenizer()
+    def test_an_output_without_llm_chats_text_is_rendered_by_the_tokenizer(self, mock_llm_cls, mock_sp_cls):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        mock_llm.chat.return_value = [_request_output(prompt=None)]
+        image = Image.new("RGB", (8, 8))
 
-        def render(messages, **kwargs):
-            if not isinstance(messages[-1]["content"], str):
-                raise TypeError("can only concatenate str")
-            budget = kwargs.get("thinking_budget", -1)
-            return "assistant\n" + ("<think>\n\n</think>" if budget == 0 else "")
+        [row] = backend._start([image], ["q"], "sys", {"enable_reasoning": True}, "render", None, None, {})
 
-        tokenizer.apply_chat_template.side_effect = render
-        backend, mock_llm = self._make_backend(mock_llm_cls, tokenizer=tokenizer)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{4: 1.0}])
-        ]
-
-        backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert mock_llm.chat.call_args.kwargs == {
-            "chat_template_kwargs": {"thinking_budget": 0}
-        }
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_thinking_on_warns_without_a_way_to_think(self, mock_llm_cls, mock_sp_cls):
-        with pytest.warns(UserWarning, match="no way to turn thinking on"):
-            self._make_backend(mock_llm_cls, thinking=True)
-
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_chat_template_kwargs_reach_both_renderings(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        backend, mock_llm = self._make_backend(
-            mock_llm_cls, chat_template_kwargs={"enable_thinking": False}
-        )
-        mock_llm.chat.return_value = [
-            _request_output(prompt=None, prompt_ids=[1, THINK_START], steps=[{6: 1.0}])
-        ]
-        mock_llm.generate.side_effect = [
-            [_separator_output()],
-            [_readout_output({4: 0.5, 5: 0.5})],
-        ]
-
-        backend.query([], "q", interest_tokens=["Yes", "No"])
-
-        assert mock_llm.chat.call_args.kwargs == {
-            "chat_template_kwargs": {"enable_thinking": False}
-        }
+        assert row.text == "render:q"
         rendered = mock_llm.get_tokenizer.return_value.apply_chat_template.call_args
-        assert rendered.kwargs["enable_thinking"] is False
+        assert rendered.args[0][0] == mock_llm.chat.call_args.args[0][0][0] == {"role": "system", "content": "sys"}
+        assert rendered.args[0][-1]["content"][0] == {"type": "image"}
+        assert rendered.kwargs["enable_reasoning"] is True
 
+    @pytest.mark.parametrize("generate", [False, True], ids=["scored", "generated"])
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
-    def test_chat_call_unchanged_without_template_kwargs(
-        self, mock_llm_cls, mock_sp_cls
-    ):
-        backend, mock_llm = self._make_backend(mock_llm_cls)
-        mock_llm.chat.return_value = [
-            _request_output(prompt_ids=[1, 2], steps=[{4: 1.0}])
+    def test_reasoning_runs_on_a_chat_template(self, mock_llm_cls, mock_sp_cls, generate):
+        """Options reach the template, the reasoning is generated, and the answer is read after it."""
+        backend, mock_llm = self._make_backend(mock_llm_cls, template=SWITCH_ON)
+        prompt = "<|user|>q<|end|>\n<|assistant|><think>\n"
+        mock_llm.chat.return_value = [_request_output(prompt=prompt)]
+        mock_llm.generate.side_effect = [
+            [_request_output(token_ids=[2, 2], text="rr", stop_reason="</think>")],
+            [_request_output(steps=[{3: 0.9, 4: 0.1}], text="Yes", token_ids=[3])],
         ]
 
-        backend.query([], "q", interest_tokens=["Yes", "No"])
+        output = backend.query([], "q", generate=generate, interest_tokens=["Yes", "No"],
+                               plan=backend.prepare(Options("on")))
 
+        assert self._generated_prompts(mock_llm)[-1] == [prompt + "rr</think>\n\n"]
         assert mock_llm.chat.call_args.kwargs == {}
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"thinking": "think"},
-            {"thinking": True, "thinking_delimiters": None},
-            {"max_thinking_tokens": 0},
-            {"thinking_delimiters": ("<think>",)},
-            {"thinking_truncation_notice": ""},
-            {"thinking_truncation_notice": "cut</think>"},
-        ],
-    )
-    @patch("s3e.backends.vllm.SamplingParams")
-    @patch("s3e.backends.vllm.LLM")
-    def test_invalid_thinking_options_rejected_before_engine_start(
-        self, mock_llm_cls, mock_sp_cls, kwargs
-    ):
-        from s3e.backends.vllm import VLLMBackend
-
-        with pytest.raises(ValueError):
-            with patch("torch.cuda.device_count", return_value=1):
-                VLLMBackend("test/model", **kwargs)
-
-        mock_llm_cls.assert_not_called()
+        assert (output.reasoning, output.reasoning_truncated) == ("rr", False)
+        assert output.text == "Yes" if generate else output.token_probs == pytest.approx({"Yes": 0.9, "No": 0.1})
 
 
 @pytest.mark.slow
@@ -1446,18 +1000,16 @@ class TestVLLMBackendIntegration:
     not torch.cuda.is_available() or importlib.util.find_spec("vllm") is None,
     reason="vLLM requires CUDA and an installed vllm package",
 )
-class TestVLLMBackendThinkingIntegration:
-    """Thinking handling with a real thinking model via vLLM.
+class TestVLLMBackendReasoningIntegration:
+    """Reasoning options with a real reasoning model via vLLM.
 
-    Qwen3.5-0.8B's template reads ``enable_thinking``, which the backend sets
-    from ``thinking``; turning it on through ``chat_template_kwargs`` instead
-    makes every prompt end inside an open ``<think>`` block, which
-    ``thinking=False`` closes. Same GPU requirements as
+    Qwen3.5-0.8B's template reads ``enable_thinking``. Same GPU requirements as
     :class:`TestVLLMBackendIntegration`.
     """
 
-    THINKING_VLM_ID = "Qwen/Qwen3.5-0.8B"
+    REASONING_VLM_ID = "Qwen/Qwen3.5-0.8B"
     PROMPT = "Is the image red? Answer Yes or No."
+    OFF, ON = Options(), Options(Reasoning("on", budget=64))
 
     @pytest.fixture(scope="class")
     def backend(self):
@@ -1466,7 +1018,7 @@ class TestVLLMBackendThinkingIntegration:
         from s3e.backends.vllm import VLLMBackend
 
         return VLLMBackend(
-            self.THINKING_VLM_ID,
+            self.REASONING_VLM_ID,
             tensor_parallel_size=1,
             gpu_memory_utilization=0.3,
             max_model_len=4096,
@@ -1478,55 +1030,30 @@ class TestVLLMBackendThinkingIntegration:
     def image(self):
         return Image.new("RGB", (64, 64), color=(200, 30, 30))
 
-    def test_closing_the_block_matches_thinking_off(self, backend, image):
-        """The closed block plus separator is the thinking-off prompt.
+    def test_off_asks_the_template_for_no_reasoning(self, backend, image):
+        plan = backend.prepare(self.OFF)
+        result = backend.query(
+            [image], self.PROMPT, interest_tokens=["Yes", "No"], plan=plan
+        )
 
-        Both are read from a prefill over the same token ids, so the
-        probabilities agree to float precision, not just approximately.
-        """
-        off = backend.query([image], self.PROMPT, interest_tokens=["Yes", "No"])
-        backend.chat_template_kwargs = {"enable_thinking": True}
-        try:
-            closed = backend.query([image], self.PROMPT, interest_tokens=["Yes", "No"])
-        finally:
-            backend.chat_template_kwargs = {}
+        assert plan.variables == {"enable_thinking": False}
+        assert result.reasoning is None
 
-        assert closed.reasoning == ""
-        assert off.reasoning is None
-        for token in ("Yes", "No"):
-            assert closed.token_probs[token] == pytest.approx(
-                off.token_probs[token], abs=1e-3
-            )
-
-    def test_thinking_generates_reasoning(self, backend, image):
-        backend.thinking, backend.max_thinking_tokens = True, 64
-        try:
-            result = backend.query([image], self.PROMPT, interest_tokens=["Yes", "No"])
-        finally:
-            backend.thinking, backend.max_thinking_tokens = False, 1024
+    def test_on_generates_reasoning(self, backend, image):
+        result = backend.query(
+            [image], self.PROMPT, interest_tokens=["Yes", "No"], plan=backend.prepare(self.ON)
+        )
 
         assert result.reasoning
         assert sum(result.token_probs.values()) > 0.5
 
     def test_text_mode_reasons_then_replies(self, backend, image):
-        backend.thinking, backend.max_thinking_tokens = True, 32
-        try:
-            result = backend.query([image], self.PROMPT, generate=True, max_tokens=8)
-        finally:
-            backend.thinking, backend.max_thinking_tokens = False, 1024
+        result = backend.query(
+            [image], self.PROMPT, generate=True, max_tokens=8, plan=backend.prepare(self.ON)
+        )
 
         assert result.reasoning
         assert isinstance(result.text, str)
-
-    def test_text_mode_answers_after_a_closed_block(self, backend, image):
-        backend.chat_template_kwargs = {"enable_thinking": True}
-        try:
-            result = backend.query([image], self.PROMPT, generate=True, max_tokens=8)
-        finally:
-            backend.chat_template_kwargs = {}
-
-        assert result.reasoning == ""
-        assert result.text
 
 
 @pytest.mark.slow

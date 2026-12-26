@@ -11,12 +11,14 @@ from PIL import Image
 
 pytest.importorskip("openai", reason="openai not installed (s3e[openai])")
 
+from s3e import Options, Reasoning
 from s3e.backends.backend import VLMOutput
 from s3e.backends.openai import OpenAIVLM
 
 
 class TestOpenAIVLM:
-    def _make_mock_response(self, token_logprobs):
+    @staticmethod
+    def _make_mock_response(token_logprobs, reasoning=None, reasoning_tokens=None):
         """Create a mock OpenAI response with given token->logprob pairs."""
 
         mock_top_logprobs = []
@@ -32,9 +34,12 @@ class TestOpenAIVLM:
         mock_choice = MagicMock()
         mock_choice.logprobs.content = [mock_content]
         mock_choice.message.content = "yes"
+        mock_choice.message.reasoning = None
+        mock_choice.message.reasoning_content = reasoning
 
         mock_response = MagicMock()
         mock_response.choices = [mock_choice]
+        mock_response.usage.completion_tokens_details.reasoning_tokens = reasoning_tokens
         return mock_response
 
     @patch("s3e.backends.openai.openai")
@@ -214,7 +219,8 @@ class TestOpenAIVLM:
         mock_choice = MagicMock()
         mock_choice.message.content = "yes"
         mock_choice.logprobs = None
-        mock_response = MagicMock()
+        mock_choice.message.reasoning = mock_choice.message.reasoning_content = None
+        mock_response = MagicMock(usage=None)
         mock_response.choices = [mock_choice]
         mock_client.chat.completions.create.return_value = mock_response
 
@@ -234,7 +240,8 @@ class TestOpenAIVLM:
         mock_choice = MagicMock()
         mock_choice.message.content = "yes"
         mock_choice.logprobs.content = []
-        mock_response = MagicMock()
+        mock_choice.message.reasoning = mock_choice.message.reasoning_content = None
+        mock_response = MagicMock(usage=None)
         mock_response.choices = [mock_choice]
         mock_client.chat.completions.create.return_value = mock_response
 
@@ -288,3 +295,64 @@ class TestOpenAIVLM:
         with pytest.raises(BadRequestError):
             OpenAIVLM("gpt-6").query([], "q", generate=True)
         assert create.call_count == 1
+
+
+class TestOpenAIReasoning:
+    @pytest.mark.parametrize("options, effort", [
+        (Options(), None),
+        (Options("off"), "none"),
+        (Options("on"), "medium"),
+        (Options("xhigh"), "xhigh"),
+    ])
+    @patch("s3e.backends.openai.openai")
+    def test_the_effort_is_what_the_api_is_sent(self, mock_openai_module, options, effort):
+        mock_client = mock_openai_module.OpenAI.return_value
+        mock_client.chat.completions.create.return_value = TestOpenAIVLM._make_mock_response([("yes", -1.0)])
+        vlm = OpenAIVLM("gpt-5")
+
+        plan = vlm.prepare(options)
+        vlm.query([], "q", plan=plan)
+
+        request = mock_client.chat.completions.create.call_args.kwargs
+        assert request.get("reasoning_effort") == effort
+        assert plan.policy == ({} if effort is None else {"reasoning_effort": effort})
+        assert plan.reasons is (effort not in (None, "none"))
+
+    @pytest.mark.parametrize("reasoning", [Reasoning(budget=5), Reasoning(truncation_notice="Cut.")])
+    @patch("s3e.backends.openai.openai")
+    def test_an_api_takes_no_budget_or_notice(self, mock_openai_module, reasoning):
+        with pytest.raises(ValueError, match="bounds its own reasoning"):
+            OpenAIVLM("gpt-5").prepare(Options(reasoning))
+
+    @patch("s3e.backends.openai.openai")
+    def test_the_effort_is_asked_for_through_options_only(self, mock_openai_module):
+        with pytest.raises(ValueError, match="options=Options"):
+            OpenAIVLM("gpt-5").query([], "q", reasoning_effort="low")
+
+    @pytest.mark.parametrize("generate, reasoning, tokens", [
+        (True, "because", 7), (True, None, None), (True, "", None), (False, None, None)
+    ])
+    @patch("s3e.backends.openai.openai")
+    def test_what_the_api_says_about_reasoning_is_kept(
+        self, mock_openai_module, generate, reasoning, tokens
+    ):
+        mock_client = mock_openai_module.OpenAI.return_value
+        mock_client.chat.completions.create.return_value = TestOpenAIVLM._make_mock_response(
+            [("yes", -1.0)], reasoning, tokens
+        )
+
+        output = OpenAIVLM("gpt-5").query([], "q", generate=generate)
+
+        assert (output.reasoning, output.reasoning_tokens) == (reasoning or None, tokens)
+
+    @pytest.mark.parametrize("reasoning, tokens", [("because", None), (None, 7)])
+    @patch("s3e.backends.openai.openai")
+    def test_probabilities_are_refused_when_the_model_reasoned_first(self, mock_openai_module, reasoning, tokens):
+        """They would be those of the reasoning's first token."""
+        mock_client = mock_openai_module.OpenAI.return_value
+        mock_client.chat.completions.create.return_value = TestOpenAIVLM._make_mock_response(
+            [("No", -0.1)], reasoning, tokens
+        )
+
+        with pytest.raises(ValueError, match="text_match"):
+            OpenAIVLM("gpt-5").query([], "q")

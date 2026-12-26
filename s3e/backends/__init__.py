@@ -11,9 +11,11 @@ optional dependency. The concrete backends are exposed lazily so that
 import importlib
 
 from .backend import VLMBackend, VLMOutput
+from .utils.conventions import Convention
 from .utils.resolve import OPENAI_MODEL_IDENTIFIER, resolve_backend
 
 __all__ = [
+    "Convention",
     "VLMBackend",
     "VLMOutput",
     "resolve_backend",

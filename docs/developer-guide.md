@@ -9,7 +9,8 @@ development setup, test commands, style, and release process, see
 | Module | Responsibility |
 |---|---|
 | `s3e/backends/` | The {class}`~s3e.VLMBackend` interface and {class}`~s3e.VLMOutput`; the HuggingFace, OpenAI, and vLLM backends |
-| `s3e/backends/utils/` | Helpers that are not backends: {func}`~s3e.resolve_backend` (model id → backend); a reverse token index and thinking-block handling shared by the local backends |
+| `s3e/backends/utils/` | Helpers that are not backends: {func}`~s3e.resolve_backend` (model id → backend), and what the local backends share, a reverse token index and the reading of chat templates |
+| `s3e/options.py` | {class}`~s3e.Options` and {class}`~s3e.Reasoning`, what a caller asks of a model on any backend |
 | `s3e/engine/` | {class}`~s3e.QueryEngine`; answer spaces ({class}`~s3e.BinaryAnswers`, {class}`~s3e.CategoricalAnswers`); results ({class}`~s3e.Prediction`, {class}`~s3e.PredictionSet`) |
 | `s3e/calibration/` | The {class}`~s3e.Calibrator` interface, {class}`~s3e.PlattCalibrator`, and calibration data ({class}`~s3e.CalibrationSet`) |
 | `s3e/translation/` | The {class}`~s3e.QueryTranslator` interface and its implementations; the JSON cache used by {class}`~s3e.LLMTranslator` |
@@ -31,8 +32,9 @@ subprocesses.
    selects the requested predicates and looks up their queries, which the
    translator produced once, at construction or in `set_problem`. Predicates
    that share a query are asked once.
-2. {meth}`QueryEngine.ask <s3e.QueryEngine.ask>` wraps each query in the
-   prompt template and sends batches of `batch_size` prompts to the backend's
+2. {meth}`QueryEngine.ask <s3e.QueryEngine.ask>` has the backend resolve the
+   options for its model (`prepare`), wraps each query in the
+   prompt template, and sends batches of `batch_size` prompts to the backend's
    `query_batch`, with the system prompt and, in `logprobs` mode, the answer
    space's interest tokens (in `text_match` mode, `generate=True` instead).
 3. The answer space scores each `VLMOutput` into per-option masses, the null
@@ -40,9 +42,11 @@ subprocesses.
 4. Each result becomes an immutable `Prediction`; probabilities, answers,
    and states are derived from the stored masses on first access. The engine
    emits one `UnmatchedAnswerWarning` per call if some queries matched no
-   option.
+   option, another if the model was more likely to say something else, and a
+   `ReasoningWarning` if reasoning was asked for and cut off or missing.
 5. With a calibrator, the estimator first checks the calibrator's recorded
-   scoring mode, answer space, and domain fingerprint against its own, then
+   scoring mode, answer space, domain fingerprint, and generation policy
+   against its own, then
    returns `calibrator.apply(results)`.
 
 ## Extending S3E
@@ -61,28 +65,24 @@ them. `examples/custom_backend.py` is a complete, minimal backend.
 behavior. Subclass it in your backend's test module and provide a
 `make_backend` fixture to run the whole contract against your backend.
 
-A backend for local models that may think before answering can reuse
-`s3e/backends/utils/thinking.py`, as {class}`~s3e.HuggingFaceVLM` and
-{class}`~s3e.VLLMBackend` do. At construction,
-{func}`~s3e.backends.utils.thinking.resolve_thinking_tokens` finds the
-model's delimiter pair,
-{func}`~s3e.backends.utils.thinking.find_thinking_switch` finds its chat
-template's thinking switch by rendering a probe conversation, and
-{func}`~s3e.backends.utils.thinking.warn_if_thinking_unavailable` tells the
-user when `thinking=True` cannot work; every query is then rendered with
-{func}`~s3e.backends.utils.thinking.thinking_template_kwargs`. Where a block
-still appears,
-{meth}`~s3e.backends.utils.thinking.ThinkingTokens.opens_block` and the most
-likely next token tell whether a query is about to think,
-{meth}`~s3e.backends.utils.thinking.ThinkingTokens.closing_text` or a
-generated reasoning ends the block (closed by
-{func}`~s3e.backends.utils.thinking.close_truncated_block` if the budget
-ran out), and the answer token is read at the first non-whitespace
-position after it
-({func}`~s3e.backends.utils.thinking.leading_whitespace_tokens`), or the
-text reply generated after it. Text replies are split with
-{meth}`~s3e.backends.utils.thinking.ThinkingTokens.split`, and the block's
-text goes in {attr}`VLMOutput.reasoning <s3e.VLMOutput.reasoning>`.
+A backend that supports options overrides
+{meth}`~s3e.VLMBackend.prepare`. It resolves {class}`~s3e.Options` for its model
+into a {class}`~s3e.backends.backend.Plan`, which the engine passes back to
+`query_batch` as `plan`, and raises a `ValueError` for what the model cannot do.
+A backend without it still works, and refuses any option.
+
+A backend that runs models itself can subclass
+{class}`~s3e.backends.local.LocalBackend`, as {class}`~s3e.HuggingFaceVLM` and
+{class}`~s3e.VLLMBackend` do. It resolves the options and runs the queries, and
+the subclass supplies five primitives: the object that applies the chat template,
+the tokenizer, and rendering, generating, and scoring a batch.
+
+### A new option
+
+Add a field to {class}`~s3e.Options` and resolve it in the `prepare` of each
+backend that supports it. What changes an answer goes in `Plan.policy`, which
+the generation policy and calibrators pick up. The engine, the estimator, and the
+calibrators need no change.
 
 ### A new translator
 
