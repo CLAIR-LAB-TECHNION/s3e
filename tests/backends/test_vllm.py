@@ -841,6 +841,12 @@ class TestVLLMBackendReasoning:
             backend.prepare(Options("on"))
 
     @patch("s3e.backends.vllm.LLM")
+    def test_a_model_without_a_template_is_known_by_its_type(self, mock_llm_cls):
+        backend, mock_llm = self._make_backend(mock_llm_cls)
+        mock_llm.model_config.hf_config.model_type = "qwen4_moe"
+        assert backend.prepare(Options()).variables == {"enable_thinking": False}
+
+    @patch("s3e.backends.vllm.LLM")
     def test_a_bos_token_the_tokenizer_adds_is_not_sent_twice(self, mock_llm_cls):
         backend, mock_llm = self._make_backend(mock_llm_cls)
         tokenizer = mock_llm.get_tokenizer.return_value

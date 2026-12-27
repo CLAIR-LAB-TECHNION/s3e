@@ -1159,6 +1159,13 @@ class TestHuggingFaceVLMReasoning:
         assert {k: call[k] for k in _DECODING_KEYS & call.keys()} == {**decoding, "do_sample": True, "top_k": 0}
         assert not decoding.keys() & model.call_args.kwargs.keys()
 
+    @patch("s3e.backends.huggingface.AutoProcessor")
+    @patch("s3e.backends.huggingface._AutoModelClass")
+    def test_a_model_without_a_template_is_known_by_its_type(self, mock_model_cls, mock_proc_cls):
+        vlm, model, _ = self._make_vlm(mock_model_cls, mock_proc_cls)
+        model.config.model_type = "qwen4_moe"
+        assert vlm.prepare(Options()).variables == {"enable_thinking": False}
+
     @pytest.mark.parametrize("variables, error", [({}, None), ({"enable_reasoning": True}, ValueError)])
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")

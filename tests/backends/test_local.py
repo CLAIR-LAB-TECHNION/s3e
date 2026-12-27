@@ -65,6 +65,7 @@ class FakeLocal(LocalBackend):
     """
 
     model_id = "fake/model"
+    model_type = "fake"
 
     def __init__(self, source, model, convention=None, tokenizer=None, strings_only=False):
         self.templater, self.model, self.tokenizer = Templater(source, strings_only), model, tokenizer
@@ -76,6 +77,9 @@ class FakeLocal(LocalBackend):
 
     def _tokenizer(self):
         return self.tokenizer
+
+    def _model_type(self):
+        return self.model_type
 
     def _start(self, images, prompts, system_prompt, variables, mode, opener, interest_tokens,
                inference_kwargs):
@@ -319,6 +323,26 @@ class TestPlans:
         assert (output.token_probs, output.reasoning) == ({"Yes": 1.0}, "")
         assert backend.reads[-1] == USER + t.EMPTY_BLOCK
         [output] = ask(backend, Options("on"))
+        assert (output.token_probs, output.reasoning) == ({"Yes": 1.0}, THOUGHT)
+
+    @pytest.mark.parametrize("model_type, has_template, given, off", [
+        ("qwen4_moe", False, None, {"enable_thinking": False}),
+        ("qwen4_moe", True, None, {"enable_reasoning": False}),  # a template is read before the list
+        ("qwen4_moe", False, Convention(controls={"off": {"mine": 1}}), {"mine": 1}),
+        ("fake", False, None, {}),
+    ])
+    def test_a_model_without_a_template_is_looked_up(self, model_type, has_template, given, off):
+        backend = FakeLocal(t.SWITCH_ON, thinker(), given)
+        backend.model_type = model_type
+        if not has_template:
+            backend.templater.chat_template = None
+        assert backend.prepare(Options()).variables == off
+
+    def test_a_listed_model_can_be_asked_to_reason(self):
+        backend = FakeLocal(t.SWITCH_ON, thinker())
+        backend.model_type, backend.templater.chat_template = "qwen4_moe", None
+        [output] = ask(backend, Options("low"))
+        assert backend.prepare(Options("low")).variables == {"reasoning_effort": "low"}
         assert (output.token_probs, output.reasoning) == ({"Yes": 1.0}, THOUGHT)
 
     def test_a_template_error_is_shown_as_it_is(self):

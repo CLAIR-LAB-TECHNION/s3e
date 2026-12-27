@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from ..options import DEFAULT_REASONING_BUDGET, Options, Reasoning
 from .backend import Plan, VLMBackend, VLMOutput
 from .utils.conventions import (
+    KNOWN_CONVENTIONS,
     Convention,
     Turn,
     answer_lead,
@@ -108,6 +109,10 @@ class LocalBackend(VLMBackend):
         """The model's tokenizer."""
 
     @abstractmethod
+    def _model_type(self) -> str:
+        """The ``model_type`` in the model's config."""
+
+    @abstractmethod
     def _start(self, images, prompts, system_prompt, variables, mode, opener, interest_tokens,
                inference_kwargs) -> "list[Row]":
         """Render each prompt as a conversation, and read what follows it.
@@ -164,6 +169,8 @@ class LocalBackend(VLMBackend):
         owners = (self._templater(), self._tokenizer())
         sources = (getattr(owner, "chat_template", None) for owner in owners)
         template = next((source for source in sources if isinstance(source, str)), None)
+        if template is None and known == Convention():
+            known = KNOWN_CONVENTIONS.get(self._model_type(), known)
         if effort != "off" and template is None and known.controls is None:
             raise ValueError(
                 f"{self.model_id} cannot be asked to reason: it has no chat template that says how."

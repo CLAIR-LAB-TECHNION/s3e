@@ -168,6 +168,9 @@ class HuggingFaceVLM(LocalBackend):
     def _templater(self):
         return self.processor
 
+    def _model_type(self):
+        return self.model.config.model_type
+
     def _start(self, images, prompts, system_prompt, variables, mode, opener, interest_tokens,
                inference_kwargs):
         rows = [Row(self._render_prompt(images, p, system_prompt, variables)) for p in prompts]

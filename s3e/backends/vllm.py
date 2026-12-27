@@ -178,6 +178,9 @@ class VLLMBackend(LocalBackend):
     def _templater(self):
         return self._tokenizer()
 
+    def _model_type(self):
+        return self.llm.model_config.hf_config.model_type
+
     def _start(self, images, prompts, system_prompt, variables, mode, opener, interest_tokens,
                inference_kwargs):
         # Every prompt shares the same images, so build the image content once.

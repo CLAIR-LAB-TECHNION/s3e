@@ -4,8 +4,7 @@
 """How a model is asked to reason, and where its answer starts.
 
 Every family has its own convention, and its chat template spells it out. This
-module reads the convention by rendering the template, so S3E keeps no table
-of models:
+module reads the convention by rendering the template:
 
 * :func:`discover_controls` finds what turns reasoning on, off, or to a level,
   by watching which template variables change the prompt.
@@ -13,7 +12,8 @@ of models:
   the template write an assistant turn around two markers.
 
 A convention the template does not reveal is stated by the user as a
-:class:`Convention`.
+:class:`Convention`. Models published without a template are listed in
+:data:`KNOWN_CONVENTIONS`.
 """
 
 import re
@@ -73,6 +73,21 @@ class Convention:
     controls: "Mapping[str, Mapping] | None" = None
     preamble: "str | None" = None
     block: "tuple[str, str] | None" = None
+
+
+#: Conventions by ``model_type``, for models that have no chat template to read them from.
+KNOWN_CONVENTIONS = {
+    "qwen4_moe": Convention(
+        controls={
+            "off": {"enable_thinking": False},
+            "on": {},
+            "low": {"reasoning_effort": "low"},
+            "high": {"reasoning_effort": "high"},
+            "xhigh": {"reasoning_effort": "xhigh"},
+        },
+        block=("<think>", "</think>"),
+    ),
+}
 
 
 def _user(text: str = _USER) -> dict:
