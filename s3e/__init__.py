@@ -17,7 +17,7 @@ Quick start::
 
 from importlib.metadata import PackageNotFoundError, version
 
-from .backends import VLMBackend, VLMOutput, resolve_backend
+from .backends import Convention, VLMBackend, VLMOutput, resolve_backend
 from .calibration import (
     CalibrationExample,
     CalibrationSample,
@@ -33,10 +33,11 @@ from .engine import (
     Prediction,
     PredictionSet,
     QueryEngine,
-    ThinkingTruncatedWarning,
+    ReasoningWarning,
     UnmatchedAnswerWarning,
 )
 from .estimator import SemanticStateEstimator
+from .options import Options, Reasoning
 from .translation import (
     IdentityTranslator,
     LLMTranslator,
@@ -59,7 +60,10 @@ __all__ = [
     "CategoricalAnswers",
     "Prediction",
     "PredictionSet",
-    "ThinkingTruncatedWarning",
+    "Convention",
+    "Options",
+    "Reasoning",
+    "ReasoningWarning",
     "UnmatchedAnswerWarning",
     "VLMBackend",
     "VLMOutput",

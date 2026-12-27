@@ -20,7 +20,8 @@ import numpy as np
 import openai
 from openai import BadRequestError
 
-from .backend import VLMBackend, VLMOutput
+from ..options import Options
+from .backend import Plan, VLMBackend, VLMOutput
 from .utils.resolve import OPENAI_MODEL_IDENTIFIER
 
 MAX_ALLOWED_OPENAI_LOGPROBS = 20
@@ -40,6 +41,9 @@ class OpenAIVLM(VLMBackend):
         model_id: OpenAI model identifier (e.g. ``"gpt-4o"``).
             An ``"OpenAI/"`` prefix is stripped automatically.
         **client_kwargs: Additional keyword arguments for the OpenAI client constructor.
+
+    :class:`~s3e.options.Reasoning` is sent as ``reasoning_effort`` (``"on"`` as
+    ``"medium"``), and nothing is sent without it. The API rejects efforts its model does not offer.
     """
 
     def __init__(self, model_id: str, **client_kwargs):
@@ -54,6 +58,7 @@ class OpenAIVLM(VLMBackend):
         system_prompt=None,
         generate=False,
         interest_tokens=None,
+        plan=None,
         **inference_kwargs,
     ):
         """Send a query to the OpenAI API.
@@ -63,6 +68,12 @@ class OpenAIVLM(VLMBackend):
         reasoning models, stay usable via ``scoring="text_match"``) and
         returns text only, like the other backends.
         """
+        if "reasoning_effort" in inference_kwargs:
+            raise ValueError(
+                "ask for reasoning with options=Options(reasoning=...), not reasoning_effort"
+            )
+        if plan is not None and "reasoning_effort" in plan.policy:
+            inference_kwargs["reasoning_effort"] = plan.policy["reasoning_effort"]
         sends_default = self._send_default_temperature and "temperature" not in inference_kwargs
         self._set_inference_kwargs_defaults(inference_kwargs, generate)
 
@@ -94,10 +105,25 @@ class OpenAIVLM(VLMBackend):
             self._send_default_temperature = False
             del request["temperature"]
             response = self._client.chat.completions.create(**request)
-        text = response.choices[0].message.content
+        message = response.choices[0].message
+        text = message.content
+        usage = getattr(response.usage, "completion_tokens_details", None)
+        reasoning = dict(
+            # Servers such as vLLM return the reasoning (under either name), OpenAI only its length.
+            reasoning=(getattr(message, "reasoning", None)
+                       or getattr(message, "reasoning_content", None) or None),
+            reasoning_tokens=getattr(usage, "reasoning_tokens", None),
+        )
 
         if generate:
-            return VLMOutput(token_probs=None, text=text)
+            return VLMOutput(token_probs=None, text=text, **reasoning)
+
+        if reasoning["reasoning"] or reasoning["reasoning_tokens"]:
+            raise ValueError(
+                f"{self.model_id} reasoned before it answered, and the API does not say which "
+                "token probabilities belong to the answer. Use scoring='text_match', or turn "
+                "reasoning off with options=Options(reasoning='off')."
+            )
 
         # Extract token probabilities from first generated token
         token_probs, argmax_in_interest = self._extract_token_probs(
@@ -108,7 +134,17 @@ class OpenAIVLM(VLMBackend):
             token_probs=token_probs,
             text=text,
             argmax_in_interest=argmax_in_interest,
+            **reasoning,
         )
+
+    def prepare(self, options: Options) -> Plan:
+        reasoning = options.reasoning
+        if reasoning is None:
+            return Plan()
+        if reasoning.budget is not None or reasoning.truncation_notice is not None:
+            raise ValueError("an API bounds its own reasoning: it takes no budget or truncation_notice")
+        effort = {"off": "none", "on": "medium"}.get(reasoning.effort, reasoning.effort)
+        return Plan({"reasoning_effort": effort}, reasons=effort != "none")
 
     def _set_inference_kwargs_defaults(self, inference_kwargs, generate):
         # force inference logprobs in logprobs mode regardless of what the

@@ -31,47 +31,33 @@ Implementations
 
 .. autodata:: s3e.backends.backend.DEFAULT_MAX_REPLY_TOKENS
 
-Thinking models
----------------
+.. autoclass:: s3e.backends.backend.Plan
 
-Some models reason in a delimited block before they answer (e.g.
-``<think>...</think>``), opened by the chat template (Qwen3.5-4B and larger),
-by a default system prompt (Mistral reasoning models), or on request (Gemma 4
-with ``enable_thinking=True``). :class:`HuggingFaceVLM` and
-:class:`VLLMBackend` take a ``thinking`` flag: ``False`` (the default) turns
-thinking off through the chat template's switch, or closes any block that
-still appears; ``True`` turns the switch on and lets the model reason first.
-Their ``max_thinking_tokens``, ``thinking_truncation_notice``,
-``thinking_delimiters``, and ``chat_template_kwargs`` arguments refine this,
-:attr:`VLMOutput.reasoning` holds the block's text, and
-:attr:`VLMOutput.thinking_truncated` says whether the budget cut it off. The user guide's
-*Thinking models* section covers the options and the models they do not
-cover.
+Models that run locally
+-----------------------
 
-.. autodata:: s3e.backends.utils.thinking.KNOWN_THINKING_SWITCHES
-   :no-value:
+.. autoclass:: Convention
 
-.. autodata:: s3e.backends.utils.thinking.KNOWN_THINKING_DELIMITERS
-   :no-value:
+.. automodule:: s3e.backends.local
+   :no-members:
 
-Helpers for backends that handle thinking models (see the developer guide):
+.. autoclass:: s3e.backends.local.LocalBackend
+   :members: prepare, query_batch
+   :private-members: _templater, _tokenizer, _start, _generate, _score
 
-.. autofunction:: s3e.backends.utils.thinking.validate_thinking_options
+.. autoclass:: s3e.backends.local.LocalPlan
 
-.. autofunction:: s3e.backends.utils.thinking.find_thinking_switch
+.. autoclass:: s3e.backends.local.Row
 
-.. autoclass:: s3e.backends.utils.thinking.ThinkingSwitch
-   :members: template_kwargs
+.. autoclass:: s3e.backends.local.Completion
 
-.. autofunction:: s3e.backends.utils.thinking.thinking_template_kwargs
+.. automodule:: s3e.backends.utils.conventions
+   :no-members:
 
-.. autofunction:: s3e.backends.utils.thinking.warn_if_thinking_unavailable
+.. autofunction:: s3e.backends.utils.conventions.discover_controls
 
-.. autofunction:: s3e.backends.utils.thinking.resolve_thinking_tokens
+.. autofunction:: s3e.backends.utils.conventions.read_turn
 
-.. autoclass:: s3e.backends.utils.thinking.ThinkingTokens
-   :members: opens_block, closing_text, split
+.. autofunction:: s3e.backends.utils.conventions.read_preamble
 
-.. autofunction:: s3e.backends.utils.thinking.close_truncated_block
-
-.. autofunction:: s3e.backends.utils.thinking.leading_whitespace_tokens
+.. autoclass:: s3e.backends.utils.conventions.Turn

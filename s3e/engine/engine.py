@@ -3,6 +3,7 @@
 
 """QueryEngine: images + queries + an answer space -> predictions."""
 
+import json
 import sys
 import warnings
 from collections.abc import Sequence
@@ -10,6 +11,7 @@ from collections.abc import Sequence
 from PIL.Image import Image
 
 from ..backends import VLMBackend, resolve_backend
+from ..options import Options
 from .answers import SCORING_MODES, AnswerSpace, BinaryAnswers
 from .results import Prediction, PredictionSet
 
@@ -18,11 +20,11 @@ class UnmatchedAnswerWarning(UserWarning):
     """Some queries got an answer outside the answer space (see ``Prediction.matched``)."""
 
 
-class ThinkingTruncatedWarning(UserWarning):
-    """Some queries' reasoning ran out of the backend's ``max_thinking_tokens``.
+class ReasoningWarning(UserWarning):
+    """Some queries' reasoning ran out of its budget, or never happened though asked for.
 
-    The backend closed those thinking blocks and read the answer after the
-    unfinished reasoning (see ``VLMOutput.thinking_truncated``).
+    :attr:`VLMOutput.reasoning <s3e.backends.VLMOutput.reasoning>` and
+    ``VLMOutput.reasoning_truncated`` tell which.
     """
 
 
@@ -58,16 +60,31 @@ def _warn_unmatched(predictions: dict[str, Prediction], scoring: str) -> None:
     )
 
 
-def _warn_truncated(truncated: list[str], total: int) -> None:
-    if not truncated:
-        return
-    warnings.warn(
-        f"{len(truncated)} of {total} queries ran out of the thinking budget "
-        "(the backend's max_thinking_tokens), so their reasoning was cut off "
-        f"and the answer read after it. First: {truncated[0]!r}",
-        ThinkingTruncatedWarning,
-        stacklevel=_external_stacklevel(),
-    )
+def _warn_astray(predictions: dict[str, Prediction]) -> None:
+    astray = [p for p in predictions.values() if p.matched and p.argmax_in_interest is False]
+    if astray:
+        warnings.warn(
+            f"{len(astray)} of {len(predictions)} queries: the model's most likely next token is not an "
+            "answer, so the probabilities cover only part of what it would say (unassigned_mass is the "
+            f"rest). First: {astray[0].query!r}, with {astray[0].unassigned_mass:.3f} unassigned",
+            UnmatchedAnswerWarning,
+            stacklevel=_external_stacklevel(),
+        )
+
+
+def _warn_reasoning(queries: Sequence[str], outputs: Sequence) -> None:
+    """Report what a call that asked for reasoning got."""
+    cut = [query for query, output in zip(queries, outputs) if output.reasoning_truncated]
+    absent = [query for query, output in zip(queries, outputs)
+              if not (output.reasoning or output.reasoning_tokens or output.reasoning_truncated)]
+    for found, problem in ((cut, "ran out of the reasoning budget, and the answer was read after it"),
+                           (absent, "reported no reasoning although it was asked for")):
+        if found:
+            warnings.warn(
+                f"{len(found)} of {len(outputs)} queries {problem}. First: {found[0]!r}",
+                ReasoningWarning,
+                stacklevel=_external_stacklevel(),
+            )
 
 
 def _validate_scoring(scoring: str) -> str:
@@ -80,10 +97,7 @@ def _validate_scoring(scoring: str) -> str:
 
 # Decoding settings a generation policy records when they are set.
 _POLICY_KEYS = ("do_sample", "top_k", "top_p", "min_p", "repetition_penalty",
-                "presence_penalty", "frequency_penalty")
-# Policy fields recorded only when set; a calibrator without one was fitted
-# with it unset, so they are compared whenever the current policy has them.
-_COMPARED_WHEN_SET = (*_POLICY_KEYS, "thinking_truncation_notice")
+                "presence_penalty", "frequency_penalty", "extra_body")
 
 
 class QueryEngine:
@@ -98,6 +112,9 @@ class QueryEngine:
         system_prompt: Optional system prompt forwarded to the backend.
         prompt_template: Wrapper for each query; must contain ``{query}``.
         batch_size: Number of queries per backend batch call.
+        options: What to ask of the model beyond the questions, such as
+            reasoning (:class:`~s3e.options.Options`), the same for every
+            backend. :meth:`ask` can replace it for one call.
         inference_kwargs: Default per-query kwargs forwarded verbatim to the
             backend (semantics are backend-specific; see the backend class).
         vlm_kwargs: Constructor kwargs, used only when ``vlm`` is a string.
@@ -112,6 +129,7 @@ class QueryEngine:
         system_prompt: "str | None" = None,
         prompt_template: str = "{query}",
         batch_size: int = 8,
+        options: "Options | None" = None,
         inference_kwargs: "dict | None" = None,
         vlm_kwargs: "dict | None" = None,
     ):
@@ -135,7 +153,9 @@ class QueryEngine:
         self.system_prompt = system_prompt
         self.prompt_template = prompt_template
         self.batch_size = batch_size
+        self.options = options or Options()
         self.inference_kwargs = dict(inference_kwargs or {})
+        self.backend.prepare(self.options)  # raises now if the model cannot do it
 
     def close(self) -> None:
         """Close the backend, including one the caller passed in."""
@@ -148,6 +168,7 @@ class QueryEngine:
         *,
         answers: "AnswerSpace | None" = None,
         scoring: "str | None" = None,
+        options: "Options | None" = None,
         inference_kwargs: "dict | None" = None,
         keep_raw: bool = False,
     ) -> PredictionSet:
@@ -155,12 +176,16 @@ class QueryEngine:
 
         Emits one :class:`UnmatchedAnswerWarning` when any query's answer
         matched none of the answer space's options (including the null option),
-        and one :class:`ThinkingTruncatedWarning` when any query's reasoning ran
-        out of the backend's thinking budget.
+        another when the model's most likely token is none of them,
+        and a :class:`ReasoningWarning` when reasoning was asked for and some
+        queries ran out of its budget or did not reason.
         """
         space = answers if answers is not None else self.answers
         mode = _validate_scoring(scoring) if scoring is not None else self.scoring
         merged_kwargs = self._merged_kwargs(inference_kwargs)
+        plan = self.backend.prepare(options or self.options)
+        if plan is not None:
+            merged_kwargs["plan"] = plan
         generate = mode == "text_match"
         interest = None if generate else space.interest_tokens
         if interest is not None:
@@ -193,11 +218,10 @@ class QueryEngine:
                 argmax_in_interest=output.argmax_in_interest,
                 raw=output if keep_raw else None,
             )
-        truncated = dict.fromkeys(
-            query for query, output in zip(queries, outputs) if output.thinking_truncated
-        )
-        _warn_truncated(list(truncated), len(predictions))
+        if plan is not None and plan.reasons:
+            _warn_reasoning(queries, outputs)
         _warn_unmatched(predictions, mode)
+        _warn_astray(predictions)
         return PredictionSet(predictions)
 
     def ask_each(
@@ -209,26 +233,21 @@ class QueryEngine:
         """Run :meth:`ask` once per scene; combine with PredictionSet.average."""
         return [self.ask(scene, queries, **ask_kwargs) for scene in scenes]
 
-    def generation_policy(self, inference_kwargs: "dict | None" = None) -> dict:
-        """How this engine generates tokens (model, thinking, decoding), as
-        recorded by calibrators; ``inference_kwargs`` merge as in :meth:`ask`."""
+    def generation_policy(
+        self, inference_kwargs: "dict | None" = None, options: "Options | None" = None
+    ) -> dict:
+        """How this engine generates tokens (model, options as resolved,
+        decoding), as recorded by calibrators; the arguments apply as in
+        :meth:`ask`."""
         merged = self._merged_kwargs(inference_kwargs)
-        thinking = bool(getattr(self.backend, "thinking", False))
-        policy = {
-            "thinking": thinking,
-            "max_thinking_tokens": (
-                getattr(self.backend, "max_thinking_tokens", None) if thinking else None
-            ),
-            "temperature": float(merged.get("temperature") or 0.0),
-        }
+        policy = {"temperature": float(merged.get("temperature") or 0.0)}
         model_id = getattr(self.backend, "model_id", None)
         if model_id is not None:
             policy["model_id"] = model_id
-        notice = getattr(self.backend, "thinking_truncation_notice", None)
-        if thinking and notice is not None:
-            policy["thinking_truncation_notice"] = notice
+        plan = self.backend.prepare(options or self.options)
+        policy.update(plan.policy if plan is not None else {})
         policy.update({k: merged[k] for k in _POLICY_KEYS if merged.get(k) is not None})
-        return policy
+        return json.loads(json.dumps(policy))  # as a saved calibrator holds it
 
     def _merged_kwargs(self, inference_kwargs: "dict | None") -> dict:
         return {**self.inference_kwargs, **(inference_kwargs or {})}

@@ -13,12 +13,14 @@ from s3e.engine import (
     CategoricalAnswers,
     PredictionSet,
     QueryEngine,
-    ThinkingTruncatedWarning,
+    ReasoningWarning,
     UnmatchedAnswerWarning,
 )
 
+from s3e import Options
+
 from conftest import make_blank_image
-from fakes import FakeVLM
+from fakes import FakeVLM, ReasoningVLM
 
 
 @pytest.fixture
@@ -97,16 +99,10 @@ class TestInferenceKwargs:
 
 
 class TestGenerationPolicy:
-    @pytest.mark.parametrize("thinking, budget", [(True, 256), (False, None)])
-    def test_merges_per_call_kwargs_and_leaves_out_unset_settings(self, thinking, budget):
-        fake = FakeVLM()
-        fake.thinking, fake.max_thinking_tokens = thinking, 256
-        engine = QueryEngine(fake, inference_kwargs={"temperature": 0.6, "top_p": 0.9})
+    def test_merges_per_call_kwargs_and_leaves_out_unset_settings(self):
+        engine = QueryEngine(FakeVLM(), inference_kwargs={"temperature": 0.6, "top_p": 0.9})
         policy = engine.generation_policy({"top_p": 0.95, "top_k": None, "seed": 3})
-        assert policy == {
-            "thinking": thinking, "max_thinking_tokens": budget,
-            "temperature": 0.6, "top_p": 0.95,
-        }
+        assert policy == {"temperature": 0.6, "top_p": 0.95}
         assert engine.inference_kwargs == {"temperature": 0.6, "top_p": 0.9}
         temperature = engine.generation_policy({"temperature": np.float32(0.5)})["temperature"]
         assert type(temperature) is float
@@ -114,19 +110,39 @@ class TestGenerationPolicy:
 
     def test_model_id_only_when_the_backend_has_one(self):
         fake = FakeVLM()
-        assert QueryEngine(fake).generation_policy() == {
-            "thinking": False, "max_thinking_tokens": None, "temperature": 0.0
-        }
+        assert QueryEngine(fake).generation_policy() == {"temperature": 0.0}
         fake.model_id = "org/model"
         assert QueryEngine(fake).generation_policy()["model_id"] == "org/model"
 
-    @pytest.mark.parametrize("thinking, recorded", [(True, True), (False, False)])
-    def test_truncation_notice_only_when_set_and_thinking(self, thinking, recorded):
+    def test_holds_what_the_backend_resolved_the_options_to(self):
+        engine = QueryEngine(ReasoningVLM(), options=Options("low"))
+        assert engine.generation_policy()["effort"] == "low"
+        assert engine.generation_policy(options=Options("high"))["effort"] == "high"
+        assert engine.options == Options("low")
+
+
+class TestOptions:
+    def test_reach_the_backend_and_can_be_replaced_per_call(self, images):
+        fake = ReasoningVLM()
+        engine = QueryEngine(fake, options=Options("low"))
+        engine.ask(images, ["q"])
+        engine.ask(images, ["q"], options=Options("high"))
+        assert fake.prepared[-2:] == [Options("low"), Options("high")]
+        assert [c["inference_kwargs"]["plan"].policy["effort"] for c in fake.calls] == ["low", "high"]
+        assert engine.options == Options("low")
+
+    def test_a_backend_without_prepare_is_given_no_plan(self, images):
         fake = FakeVLM()
-        assert "thinking_truncation_notice" not in QueryEngine(fake).generation_policy()
-        fake.thinking, fake.thinking_truncation_notice = thinking, "CUT"
-        policy = QueryEngine(fake).generation_policy()
-        assert ("thinking_truncation_notice" in policy) is recorded
+        QueryEngine(fake).ask(images, ["q"])
+        assert "plan" not in fake.calls[0]["inference_kwargs"]
+
+    def test_a_backend_that_cannot_resolve_them_is_refused(self, images):
+        with pytest.raises(ValueError, match="supports no options"):
+            QueryEngine(FakeVLM(), options=Options("on"))
+        with pytest.raises(ValueError, match="supports no options"):
+            QueryEngine(FakeVLM()).ask(images, ["q"], options=Options("on"))
+        with pytest.raises(ValueError, match="supports no options"):
+            QueryEngine(FakeVLM()).generation_policy(options=Options("on"))
 
 
 class TestBatching:
@@ -205,6 +221,13 @@ class TestBackendMiscount:
             QueryEngine(MiscountingVLM()).ask([make_blank_image()], ["a", "b"])
 
 
+def test_an_answer_the_model_would_not_give_is_reported():
+    """The masses are normalized, so little of them would otherwise pass for certainty."""
+    vlm = FakeVLM(token_probs={"yes": 0.02}, argmax_in_interest=False)
+    with pytest.warns(UnmatchedAnswerWarning, match="1 of 1 queries.*not an answer.*0.980 unassigned"):
+        QueryEngine(vlm).ask([make_blank_image()], ["q"])
+
+
 class TestUnmatchedAnswerWarning:
     def test_one_warning_per_call_with_count_and_example(self, images):
         fake = FakeVLM(text="I cannot tell from this image. " * 10)
@@ -240,28 +263,39 @@ class TestUnmatchedAnswerWarning:
             QueryEngine(FakeVLM({"yes": 1e-9, "no": 0.0})).ask(images, ["q"])
 
 
-class _TruncatingVLM(FakeVLM):
-    """Marks the queries containing ``cut`` as cut off by the thinking budget."""
+class TestReasoningWarning:
+    @pytest.fixture
+    def fake(self):
+        fake = ReasoningVLM({"yes": 0.8, "no": 0.1})
+        fake.thought = lambda prompt: (
+            (None, None) if "none" in prompt else ("cut off", True) if "cut" in prompt else ("done", False)
+        )
+        return fake
 
-    def _output_for(self, prompt, generate, interest_tokens):
-        output = super()._output_for(prompt, generate, interest_tokens)
-        output.thinking_truncated = "cut" in prompt
-        return output
+    def test_one_warning_per_problem_with_count_and_example(self, images, fake):
+        engine = QueryEngine(fake, options=Options("on"))
+        with pytest.warns(ReasoningWarning) as record:
+            engine.ask(images, ["cut a", "whole b", "cut c", "none d"])
+        assert len(record) == 2
+        cut, absent = (str(w.message) for w in record)
+        assert "2 of 4 queries ran out of the reasoning budget" in cut and "'cut a'" in cut
+        assert "1 of 4 queries reported no reasoning" in absent and "'none d'" in absent
+        assert {w.filename for w in record} == {__file__}
 
+    def test_reasoning_tokens_count_as_reasoning(self, images):
+        class Counted(ReasoningVLM):
+            def _output_for(self, prompt, generate, interest_tokens):
+                output = super()._output_for(prompt, generate, interest_tokens)
+                output.reasoning, output.reasoning_tokens = None, 9
+                return output
 
-class TestThinkingTruncatedWarning:
-    def test_one_warning_per_call_with_count_and_example(self, images):
-        engine = QueryEngine(_TruncatingVLM({"yes": 0.8, "no": 0.1}))
-        with pytest.warns(ThinkingTruncatedWarning) as record:
-            engine.ask(images, ["cut a", "whole b", "cut c"])
-        assert len(record) == 1
-        message = str(record[0].message)
-        assert "2 of 3 queries" in message
-        assert "'cut a'" in message
-        assert record[0].filename == __file__
-
-    def test_no_warning_when_nothing_was_cut(self, images):
         with warnings.catch_warnings():
-            warnings.simplefilter("error", ThinkingTruncatedWarning)
-            QueryEngine(_TruncatingVLM()).ask(images, ["whole a"])
-            QueryEngine(FakeVLM()).ask(images, ["cut a"])  # flag left at None
+            warnings.simplefilter("error", ReasoningWarning)
+            QueryEngine(Counted(), options=Options("on")).ask(images, ["a"])
+
+    def test_no_warning_unless_reasoning_was_asked_for(self, images, fake):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ReasoningWarning)
+            QueryEngine(fake).ask(images, ["cut a", "none b"])
+            QueryEngine(FakeVLM()).ask(images, ["cut a"])
+            QueryEngine(fake, options=Options("on")).ask(images, ["whole a"])
