@@ -202,7 +202,7 @@ def resolve_thinking_tokens(
         warnings.warn(
             f"Thinking delimiters {list(candidates)} are not single tokens of "
             "the model's vocabulary, so thinking handling is off.",
-            stacklevel=3,
+            stacklevel=4,
         )
     return None
 
@@ -293,7 +293,7 @@ def warn_if_thinking_unavailable(
             "thinking delimiters is a single token of its vocabulary, so the "
             "answer after its reasoning cannot be found. It answers without "
             "thinking.",
-            stacklevel=3,
+            stacklevel=4,
         )
         return
     # Any value but the off one turns a switch on (e.g. a positive
@@ -310,7 +310,7 @@ def warn_if_thinking_unavailable(
             "its chat template has no known thinking switch set to on and "
             "does not open a thinking block. It thinks only where it opens "
             "a block itself.",
-            stacklevel=3,
+            stacklevel=4,
         )
 
 
