@@ -54,25 +54,16 @@ from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
 from .backend import (
     DEFAULT_MAX_REPLY_TOKENS,
-    VLMBackend,
     VLMOutput,
     _validate_num_logprobs,
 )
+from .local import _PROBE_PROMPT, LocalBackend, Row
 from .utils.thinking import (
     DEFAULT_MAX_THINKING_TOKENS,
     MAX_SEPARATOR_TOKENS,
-    close_truncated_block,
-    find_thinking_switch,
     leading_whitespace_tokens,
-    resolve_thinking_tokens,
-    thinking_template_kwargs,
-    validate_thinking_options,
-    warn_if_thinking_unavailable,
 )
 from .utils.token_index import build_token_reverse_index, decode_single_token_ids
-
-# The conversation rendered to find a chat template's thinking switch.
-_PROBE_PROMPT = "Is the switch on?"
 
 # SamplingParams fields that the library's own passes (reasoning, separator) inherit.
 _DECODING_KEYS = frozenset({"temperature", "top_p", "top_k", "min_p", "repetition_penalty",
@@ -84,7 +75,7 @@ def _decoding(inference_kwargs) -> dict:
             **{k: v for k, v in inference_kwargs.items() if k in _DECODING_KEYS}}
 
 
-class VLLMBackend(VLMBackend):
+class VLLMBackend(LocalBackend):
     """VLM backend backed by a local vLLM engine.
 
     The estimator always sends the *same* images with *many* prompts (one per
@@ -176,15 +167,10 @@ class VLLMBackend(VLMBackend):
     ):
         self.model_id = model_id
         self.num_logprobs = _validate_num_logprobs(num_logprobs)
-        delimiter_candidates = validate_thinking_options(
+        self._set_thinking(
             thinking, max_thinking_tokens, thinking_delimiters,
-            thinking_truncation_notice,
+            thinking_truncation_notice, chat_template_kwargs,
         )
-        self.thinking = thinking
-        self.max_thinking_tokens = max_thinking_tokens
-        self.thinking_truncation_notice = thinking_truncation_notice
-        self.thinking_delimiters = thinking_delimiters
-        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self._token_reverse_index: dict[str, list[int]] | None = None
         self._tokenizer = None
         if engine_kwargs.get("logprobs_mode", "raw_logprobs") != "raw_logprobs":
@@ -218,46 +204,7 @@ class VLLMBackend(VLMBackend):
             **engine_kwargs,
         )
 
-        self._thinking_tokens = resolve_thinking_tokens(
-            delimiter_candidates, self._get_tokenizer()
-        )
-        self._thinking_switch = (
-            None
-            if delimiter_candidates is None
-            else find_thinking_switch(self._render_probe)
-        )
-        template_kwargs = self._template_kwargs()
-        try:
-            rendered_probe = self._render_probe(template_kwargs)
-        except Exception:
-            rendered_probe = None
-        warn_if_thinking_unavailable(
-            model_id,
-            thinking,
-            self._thinking_tokens,
-            self._thinking_switch,
-            template_kwargs,
-            rendered_probe,
-        )
-
-    def query(
-        self,
-        images: list,
-        prompt: str,
-        system_prompt: str | None = None,
-        generate: bool = False,
-        interest_tokens=None,
-        **inference_kwargs,
-    ) -> VLMOutput:
-        """Send a single query to the vLLM engine."""
-        return self.query_batch(
-            images,
-            [prompt],
-            system_prompt,
-            generate,
-            interest_tokens=interest_tokens,
-            **inference_kwargs,
-        )[0]
+        self._find_thinking(self._get_tokenizer())
 
     def query_batch(
         self,
@@ -282,11 +229,6 @@ class VLLMBackend(VLMBackend):
         if not prompts:
             return []
 
-        interest_mode = interest_tokens is not None and not generate
-        sampling_params = self._build_sampling_params(
-            generate, interest_mode, **inference_kwargs
-        )
-
         # Every prompt shares the same images, so build the image content once
         # and reuse it across the per-prompt conversations.
         image_content = [{"type": "image_pil", "image_pil": image} for image in images]
@@ -310,38 +252,71 @@ class VLLMBackend(VLMBackend):
         chat_kwargs = (
             {"chat_template_kwargs": template_kwargs} if template_kwargs else {}
         )
-        tokens = self._thinking_tokens
-        if generate and tokens is not None:
-            return self._generate_after_blocks(
-                images, prompts, system_prompt, conversations, chat_kwargs,
-                tokens, inference_kwargs,
+        if generate:
+            outputs, rows = self._start_replies(conversations, chat_kwargs, inference_kwargs)
+        else:
+            outputs, rows = self._start_scores(
+                conversations, chat_kwargs, interest_tokens, inference_kwargs
             )
-        outputs = self.llm.chat(conversations, sampling_params, **chat_kwargs)
-        results = [
-            self._to_vlm_output(output, generate, interest_tokens)
+        for prompt, output, row in zip(prompts, outputs, rows):
+            if row.opened_by or row.output is None:
+                row.prompt_ids = output.prompt_token_ids or []
+                row.text = self._prompt_text(output, images, prompt, system_prompt)
+        return self._finish(images, rows, generate, interest_tokens, inference_kwargs)
+
+    def _start_scores(self, conversations, chat_kwargs, interest_tokens, inference_kwargs):
+        """Score every prompt, and find the rows about to think."""
+        outputs = self.llm.chat(
+            conversations,
+            self._build_sampling_params(False, interest_tokens is not None, **inference_kwargs),
+            **chat_kwargs,
+        )
+        rows = [Row(output=self._to_vlm_output(output, interest_tokens)) for output in outputs]
+        tokens = self._thinking_tokens
+        if tokens is not None:
+            for output, row in zip(outputs, rows):
+                start_entry = output.outputs[0].logprobs[0].get(tokens.start_id)
+                if self._opens_block(output.prompt_token_ids or []):
+                    row.opened_by = "prompt"
+                elif start_entry is not None and start_entry.rank == 1:
+                    row.opened_by = "model"
+        return outputs, rows
+
+    def _start_replies(self, conversations, chat_kwargs, inference_kwargs):
+        """Generate the replies that need no thinking block ended first.
+
+        When the chat template opens the block, ``LLM.chat`` only renders the
+        prompts (one greedy token), and every reply is generated later: past
+        the block, or as is where the template left it closed after all.
+        Otherwise a reply stops at a token that opens a block.
+        """
+        tokens = self._thinking_tokens
+        if self._template_opens_block():
+            outputs = self.llm.chat(
+                conversations, SamplingParams(max_tokens=1, temperature=0.0), **chat_kwargs
+            )
+            return outputs, [
+                Row(opened_by="prompt" if self._opens_block(output.prompt_token_ids or []) else None)
+                for output in outputs
+            ]
+        if tokens is not None:
+            stops = [*(inference_kwargs.get("stop_token_ids") or []), tokens.start_id]
+            inference_kwargs = {**inference_kwargs, "stop_token_ids": stops}
+        outputs = self.llm.chat(
+            conversations, self._build_sampling_params(True, **inference_kwargs), **chat_kwargs
+        )
+        return outputs, [
+            Row(opened_by="model")
+            if tokens is not None and list(output.outputs[0].token_ids[:1]) == [tokens.start_id]
+            else Row(output=self._text_output(output))
             for output in outputs
         ]
-        if generate:
-            return results
-        return self._skip_thinking(
-            images, prompts, system_prompt, outputs, results,
-            interest_tokens, inference_kwargs,
-        )
 
     def _get_tokenizer(self):
         """The engine's tokenizer, fetched once."""
         if self._tokenizer is None:
             self._tokenizer = self.llm.get_tokenizer()
         return self._tokenizer
-
-    def _template_kwargs(self) -> dict:
-        """Chat-template variables: the thinking switch, then the caller's."""
-        return thinking_template_kwargs(
-            self.thinking,
-            self._thinking_tokens,
-            self._thinking_switch,
-            self.chat_template_kwargs,
-        )
 
     def _render_probe(self, template_kwargs: dict) -> str:
         """Render a fixed conversation with ``template_kwargs``.
@@ -359,54 +334,6 @@ class VLLMBackend(VLMBackend):
                 tokenize=False,
                 **template_kwargs,
             )
-
-    def _skip_thinking(
-        self, images, prompts, system_prompt, outputs, results,
-        interest_tokens, inference_kwargs,
-    ):
-        """Re-score the rows whose answer would come after a thinking block.
-
-        A row thinks when its prompt ends with an opening delimiter or its
-        most likely next token opens one. Those rows are re-run through
-        ``LLM.generate`` on the rendered prompt plus the closed block (empty,
-        or the generated reasoning), and read at the answer after it.
-        """
-        tokens = self._thinking_tokens
-        if tokens is None:
-            return results
-
-        rows, prompt_open = [], []
-        for row, output in enumerate(outputs):
-            is_open = tokens.opens_block(
-                output.prompt_token_ids or [], self._decode_with_special_tokens
-            )
-            start_entry = output.outputs[0].logprobs[0].get(tokens.start_id)
-            if is_open or (start_entry is not None and start_entry.rank == 1):
-                rows.append(row)
-                prompt_open.append(is_open)
-        if not rows:
-            return results
-
-        prompt_texts = [
-            self._prompt_text(outputs[row], images, prompts[row], system_prompt)
-            for row in rows
-        ]
-        continuations, reasonings, truncated = self._close_blocks(
-            images, prompt_texts, prompt_open, tokens, inference_kwargs
-        )
-
-        answers = self._answer_outputs_after(
-            images,
-            continuations,
-            [outputs[row].prompt_token_ids or [] for row in rows],
-            interest_tokens,
-            inference_kwargs,
-        )
-        results = list(results)
-        for row, answer, reasoning, cut in zip(rows, answers, reasonings, truncated):
-            answer.reasoning, answer.thinking_truncated = reasoning, cut
-            results[row] = answer
-        return results
 
     def _prompt_text(self, output, images, prompt, system_prompt) -> str:
         """The prompt text ``LLM.chat`` rendered for ``output``.
@@ -453,184 +380,55 @@ class VLLMBackend(VLMBackend):
             return {"prompt": text}
         return {"prompt": text, "multi_modal_data": {"image": list(images)}}
 
-    def _close_blocks(self, images, prompt_texts, prompt_open, tokens, inference_kwargs):
-        """Continue each prompt past a closed thinking block.
-
-        ``prompt_open`` says whether each prompt ends inside the block; the
-        others get the opening delimiter first. With thinking on, the model
-        reasons first (:meth:`_think`); with it off, the block is closed at
-        once. Returns the continuations, the reasoning texts, and whether
-        each reasoning ran out of the budget (None with thinking off).
-        """
-        if self.thinking:
-            # Open the block where the model was about to, so the reasoning
-            # is generated inside it even if generate() starts differently.
-            return self._think(
-                images,
-                [
-                    text if is_open else text + tokens.start
-                    for text, is_open in zip(prompt_texts, prompt_open)
-                ],
-                tokens,
-                inference_kwargs,
-            )
-        return (
-            [
-                text + tokens.closing_text(text, is_open)
-                for text, is_open in zip(prompt_texts, prompt_open)
-            ],
-            [""] * len(prompt_texts),
-            [None] * len(prompt_texts),
-        )
-
-    def _think(self, images, prompt_texts, tokens, inference_kwargs):
-        """Generate each prompt's reasoning, up to ``max_thinking_tokens``.
-
-        Every prompt ends inside an open block. Returns one continuation per
-        prompt (the prompt plus its reasoning, ending with the closing
-        delimiter, which is appended when the budget ran out or the model
-        stopped first), the reasoning texts, and whether each ran out of the
-        budget. A block the budget cut off gets the truncation notice, if
-        any, before its closing delimiter.
-        """
-        tokenizer = self._get_tokenizer()
-        sampling_params = SamplingParams(
-            **_decoding(inference_kwargs),
-            max_tokens=self.max_thinking_tokens,
-            stop_token_ids=[tokens.end_id],
-        )
+    def _generate_thinking(self, images, prompts, inference_kwargs):
+        tokenizer, end_id = self._get_tokenizer(), self._thinking_tokens.end_id
         outputs = self.llm.generate(
-            [self._engine_prompt(text, images) for text in prompt_texts],
-            sampling_params,
+            [self._engine_prompt(text, images) for text in prompts],
+            SamplingParams(
+                **_decoding(inference_kwargs),
+                max_tokens=self.max_thinking_tokens,
+                stop_token_ids=[end_id],
+            ),
         )
         special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
-
-        continuations, reasonings, truncated = [], [], []
-        for text, output in zip(prompt_texts, outputs):
+        thoughts = []
+        for output in outputs:
             completion = output.outputs[0]
             ids = [int(token_id) for token_id in completion.token_ids]
-            cut = False
-            if tokens.end_id in ids:
-                ids = ids[: ids.index(tokens.end_id) + 1]
-            elif completion.stop_reason == tokens.end_id:
-                ids.append(tokens.end_id)
+            truncated = False
+            if end_id in ids:
+                ids = ids[: ids.index(end_id) + 1]
+            elif completion.stop_reason == end_id:
+                ids.append(end_id)
             else:
-                cut = completion.finish_reason == "length"
+                truncated = completion.finish_reason == "length"
                 while ids and ids[-1] in special_ids:
                     ids.pop()
-            generated = tokenizer.decode(ids, skip_special_tokens=False)
-            if not ids or ids[-1] != tokens.end_id:
-                generated += close_truncated_block(
-                    tokens.end, self.thinking_truncation_notice if cut else None
-                )
-            reasoning_ids, _ = tokens.split(ids, prompt_open=True)
-            continuations.append(text + generated)
-            reasonings.append(
-                tokenizer.decode(reasoning_ids or [], skip_special_tokens=True).strip()
-            )
-            truncated.append(cut)
-        return continuations, reasonings, truncated
+            thoughts.append((ids, truncated))
+        return thoughts
 
-    def _generate_after_blocks(
-        self, images, prompts, system_prompt, conversations, chat_kwargs,
-        tokens, inference_kwargs,
-    ) -> list[VLMOutput]:
-        """Text replies of a model with thinking blocks.
-
-        When the chat template opens the block, ``LLM.chat`` only renders the
-        prompts (one greedy token) and every row is continued: past the
-        block, or as is where the template left it closed after all.
-        Otherwise replies stop at a token that opens a block, and only those
-        rows are continued. The block is closed (:meth:`_close_blocks`: at
-        once, or after the model's reasoning) and the reply generated after
-        it.
-        """
-        if self._template_opens_block(tokens):
-            # Only render the prompts; every reply is generated below.
-            outputs = self.llm.chat(
-                conversations,
-                SamplingParams(max_tokens=1, temperature=0.0),
-                **chat_kwargs,
-            )
-            results = [None] * len(outputs)
-            opened = [
-                tokens.opens_block(
-                    output.prompt_token_ids or [], self._decode_with_special_tokens
-                )
-                for output in outputs
-            ]
-            # Row -> whether its prompt opened the block (else its reply did).
-            blocks = {row: True for row, is_open in enumerate(opened) if is_open}
-            as_is = [row for row, is_open in enumerate(opened) if not is_open]
-        else:
-            stop_kwargs = dict(inference_kwargs)
-            stop_kwargs["stop_token_ids"] = [
-                *(stop_kwargs.get("stop_token_ids") or []), tokens.start_id
-            ]
-            outputs = self.llm.chat(
-                conversations,
-                self._build_sampling_params(True, **stop_kwargs),
-                **chat_kwargs,
-            )
-            results = [self._text_output(output) for output in outputs]
-            blocks = {
-                row: False
-                for row, output in enumerate(outputs)
-                if list(output.outputs[0].token_ids[:1]) == [tokens.start_id]
-            }
-            as_is = []
-        if not (blocks or as_is):
-            return results
-
-        block_rows = list(blocks)
-        texts = {
-            row: self._prompt_text(outputs[row], images, prompts[row], system_prompt)
-            for row in block_rows + as_is
-        }
-        continuations, reasonings, truncated = self._close_blocks(
-            images,
-            [texts[row] for row in block_rows],
-            [blocks[row] for row in block_rows],
-            tokens,
-            inference_kwargs,
+    def _answer_rows(self, images, rows, generate, interest_tokens, inference_kwargs):
+        if not generate:
+            return self._score_after(images, rows, interest_tokens, inference_kwargs)
+        outputs = self._continue(
+            images, rows, self._build_sampling_params(True, **inference_kwargs)
         )
-        replies = self.llm.generate(
-            [
-                self._engine_prompt(text, images)
-                for text in continuations + [texts[row] for row in as_is]
-            ],
-            self._build_sampling_params(True, **inference_kwargs),
-        )
-        for index, (row, reply) in enumerate(zip(block_rows + as_is, replies)):
-            self._check_continuation(
-                outputs[row].prompt_token_ids or [], reply.prompt_token_ids or []
-            )
-            text = reply.outputs[0].text
-            results[row] = (
-                VLMOutput(
-                    token_probs=None,
-                    text=text.lstrip(),
-                    reasoning=reasonings[index],
-                    thinking_truncated=truncated[index],
-                )
-                if index < len(block_rows)
-                else VLMOutput(token_probs=None, text=text)
-            )
-        return results
+        return [VLMOutput(token_probs=None, text=output.outputs[0].text) for output in outputs]
 
-    def _template_opens_block(self, tokens) -> bool:
+    def _template_opens_block(self) -> bool:
         """Whether the chat template ends prompts by opening a thinking block."""
+        if self._thinking_tokens is None:
+            return False
         try:
             rendered = self._render_probe(self._template_kwargs())
         except Exception:
             return False
-        return rendered.rstrip().endswith(tokens.start)
+        return rendered.rstrip().endswith(self._thinking_tokens.start)
 
-    def _answer_outputs_after(
-        self, images, continuations, chat_prompt_ids, interest_tokens,
-        inference_kwargs,
+    def _score_after(
+        self, images, rows, interest_tokens, inference_kwargs
     ) -> list[VLMOutput]:
-        """Score the answer token after each continuation's closed block.
+        """Score the answer token after each row's closed block.
 
         Chat templates put whitespace between a closed block and the answer
         (``"\\n\\n"`` for Qwen). A few generated steps find it, and the answer
@@ -638,22 +436,18 @@ class VLLMBackend(VLMBackend):
         the continuation plus that whitespace. Reading it after a decode step
         instead would differ: vLLM's prefill and decode kernels disagree
         slightly for some architectures (e.g. Qwen3.5's linear attention).
-        ``chat_prompt_ids`` are the prompt ids ``LLM.chat`` scored for each
-        continuation, which it must extend.
         """
         tokenizer = self._get_tokenizer()
-        separator_outputs = self.llm.generate(
-            [self._engine_prompt(text, images) for text in continuations],
+        separator_outputs = self._continue(
+            images, rows,
             SamplingParams(**_decoding(inference_kwargs), max_tokens=MAX_SEPARATOR_TOKENS),
         )
-        for prompt_ids, output in zip(chat_prompt_ids, separator_outputs):
-            self._check_continuation(prompt_ids, output.prompt_token_ids or [])
         texts, stuck = [], []
-        for text, output in zip(continuations, separator_outputs):
+        for row, output in zip(rows, separator_outputs):
             ids = [int(token_id) for token_id in output.outputs[0].token_ids]
             count = leading_whitespace_tokens(decode_single_token_ids(tokenizer, ids))
             stuck.append(count == len(ids))
-            texts.append(text + tokenizer.decode(ids[:count], skip_special_tokens=False))
+            texts.append(row.text + tokenizer.decode(ids[:count], skip_special_tokens=False))
 
         sampling_params = self._build_sampling_params(
             False, interest_tokens is not None, **inference_kwargs
@@ -665,9 +459,18 @@ class VLLMBackend(VLMBackend):
             VLMOutput(
                 token_probs=dict.fromkeys(interest_tokens or (), 0.0),
                 argmax_in_interest=False if interest_tokens is not None else None,
-            ) if is_stuck else self._to_vlm_output(output, False, interest_tokens)
+            ) if is_stuck else self._to_vlm_output(output, interest_tokens)
             for output, is_stuck in zip(outputs, stuck)
         ]
+
+    def _continue(self, images, rows, sampling_params):
+        """``LLM.generate`` from each row's text, which must extend its prompt."""
+        outputs = self.llm.generate(
+            [self._engine_prompt(row.text, images) for row in rows], sampling_params
+        )
+        for row, output in zip(rows, outputs):
+            self._check_continuation(row.prompt_ids, output.prompt_token_ids or [])
+        return outputs
 
     def _check_continuation(self, chat_prompt_ids, continuation_ids) -> None:
         """Raise unless a continuation's ids extend those ``LLM.chat`` scored.
@@ -687,10 +490,9 @@ class VLLMBackend(VLMBackend):
             "adds a BOS token. Use HuggingFaceVLM for this model."
         )
 
-    def _decode_with_special_tokens(self, token_ids) -> str:
-        """Decode token ids into text, special tokens included."""
+    def _decode_sequence(self, token_ids, skip_special_tokens: bool) -> str:
         return self._get_tokenizer().decode(
-            list(token_ids), skip_special_tokens=False
+            list(token_ids), skip_special_tokens=skip_special_tokens
         )
 
     def _build_sampling_params(
@@ -732,13 +534,9 @@ class VLLMBackend(VLMBackend):
                 inference_kwargs.setdefault("detokenize", False)
         return SamplingParams(**inference_kwargs)
 
-    def _to_vlm_output(
-        self, output, generate: bool, interest_tokens=None
-    ) -> VLMOutput:
-        """Convert one vLLM RequestOutput into a :class:`VLMOutput`."""
+    def _to_vlm_output(self, output, interest_tokens=None) -> VLMOutput:
+        """Convert one scored vLLM RequestOutput into a :class:`VLMOutput`."""
         completion = output.outputs[0]
-        if generate:
-            return self._text_output(output)
 
         # Logprobs mode reads the distribution over the next answer token. With
         # the default max_tokens=1 this is the only generated position and
@@ -782,10 +580,7 @@ class VLLMBackend(VLMBackend):
         if tokens is None:
             return VLMOutput(token_probs=None, text=completion.text)
         reasoning_ids, answer_ids = tokens.split(
-            completion.token_ids,
-            tokens.opens_block(
-                output.prompt_token_ids or [], self._decode_with_special_tokens
-            ),
+            completion.token_ids, self._opens_block(output.prompt_token_ids or [])
         )
         if reasoning_ids is None:
             return VLMOutput(token_probs=None, text=completion.text)

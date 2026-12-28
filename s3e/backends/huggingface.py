@@ -10,7 +10,6 @@ checkpoints in the tests and walkthrough notebook).
 """
 
 import gc
-from functools import partial
 
 from .._deps import require
 
@@ -22,20 +21,14 @@ from transformers import AutoProcessor, GenerationConfig, StoppingCriteria, Stop
 
 from .backend import (
     DEFAULT_MAX_REPLY_TOKENS,
-    VLMBackend,
     VLMOutput,
     _validate_num_logprobs,
 )
+from .local import _PROBE_PROMPT, LocalBackend, Row
 from .utils.thinking import (
     DEFAULT_MAX_THINKING_TOKENS,
     MAX_SEPARATOR_TOKENS,
-    close_truncated_block,
-    find_thinking_switch,
     leading_whitespace_tokens,
-    resolve_thinking_tokens,
-    thinking_template_kwargs,
-    validate_thinking_options,
-    warn_if_thinking_unavailable,
 )
 from .utils.token_index import build_token_reverse_index
 
@@ -115,11 +108,7 @@ class _StopAtFirstToken(StoppingCriteria):
         return (input_ids[:, -1] == self.token_id) & first_step
 
 
-# The conversation rendered to find a chat template's thinking switch.
-_PROBE_PROMPT = "Is the switch on?"
-
-
-class HuggingFaceVLM(VLMBackend):
+class HuggingFaceVLM(LocalBackend):
     """VLM backend using HuggingFace Transformers Auto classes.
 
     Args:
@@ -199,15 +188,10 @@ class HuggingFaceVLM(VLMBackend):
     ):
         self.model_id = model_id
         self.num_logprobs = _validate_num_logprobs(num_logprobs)
-        delimiter_candidates = validate_thinking_options(
+        self._set_thinking(
             thinking, max_thinking_tokens, thinking_delimiters,
-            thinking_truncation_notice,
+            thinking_truncation_notice, chat_template_kwargs,
         )
-        self.thinking = thinking
-        self.max_thinking_tokens = max_thinking_tokens
-        self.thinking_truncation_notice = thinking_truncation_notice
-        self.thinking_delimiters = thinking_delimiters
-        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self._token_reverse_index: dict[str, list[int]] | None = None
 
         if torch_dtype is None:
@@ -245,47 +229,7 @@ class HuggingFaceVLM(VLMBackend):
             kept["pad_token_id"] = self._pad_token_id(eos_ids)
             self.model.generation_config = GenerationConfig(**kept)
 
-        self._thinking_tokens = resolve_thinking_tokens(
-            delimiter_candidates, tokenizer
-        )
-        self._thinking_switch = (
-            None
-            if delimiter_candidates is None
-            else find_thinking_switch(self._render_probe)
-        )
-        template_kwargs = self._template_kwargs()
-        try:
-            rendered_probe = self._render_probe(template_kwargs)
-        except Exception:
-            rendered_probe = None
-        warn_if_thinking_unavailable(
-            model_id,
-            thinking,
-            self._thinking_tokens,
-            self._thinking_switch,
-            template_kwargs,
-            rendered_probe,
-        )
-
-    def query(
-        self,
-        images,
-        prompt,
-        system_prompt=None,
-        generate=False,
-        interest_tokens=None,
-        **inference_kwargs,
-    ):
-        """Send a single query to the HuggingFace VLM."""
-        results = self.query_batch(
-            images,
-            [prompt],
-            system_prompt,
-            generate,
-            interest_tokens=interest_tokens,
-            **inference_kwargs,
-        )
-        return results[0]
+        self._find_thinking(tokenizer)
 
     def query_batch(
         self,
@@ -300,72 +244,105 @@ class HuggingFaceVLM(VLMBackend):
         if not prompts:
             return []
 
-        # by default, only keep the last token's log probabilities to avoid
-        # OOM; generate() manages its own logits, so only the forward pass
-        # gets this default
-        if not generate and "logits_to_keep" not in inference_kwargs:
+        if generate:
+            if not any(
+                key in inference_kwargs
+                for key in ("max_new_tokens", "max_length", "generation_config")
+            ):
+                inference_kwargs["max_new_tokens"] = DEFAULT_MAX_REPLY_TOKENS
+        elif "logits_to_keep" not in inference_kwargs:
+            # by default, only keep the last token's log probabilities to
+            # avoid OOM; generate() manages its own logits
             inference_kwargs["logits_to_keep"] = 1
 
-        text_inputs = [
-            self._render_prompt(images, prompt, system_prompt)
-            for prompt in prompts
-        ]
-        batched_images = self._build_batched_images(images, len(prompts))
-
+        texts = [self._render_prompt(images, prompt, system_prompt) for prompt in prompts]
+        args = (generate, interest_tokens, inference_kwargs)
         try:
-            inputs = self._prepare_inputs(text_inputs, batched_images)
-        except Exception:
-            return self._query_batch_sequential(
-                images,
-                prompts,
-                system_prompt,
-                generate,
-                interest_tokens=interest_tokens,
-                **inference_kwargs,
+            inputs = self._prepare_inputs(
+                texts, self._build_batched_images(images, len(prompts))
             )
+        except Exception:
+            # Correctness fallback for processors that cannot batch inputs.
+            return [
+                self._answer(images, [text], self._prepare_inputs(text, images or None), *args)[0]
+                for text in texts
+            ]
+        if not generate:
+            self._check_left_padded(inputs)
+        return self._answer(images, texts, inputs, *args)
 
+    def _answer(self, images, texts, inputs, generate, interest_tokens, inference_kwargs):
+        """Answer the prompts ``texts``, prepared as ``inputs``."""
+        rows = [Row(text=text) for text in texts]
+        input_ids = inputs.get("input_ids")
+        start_id = None
+        if self._thinking_tokens is not None and isinstance(input_ids, torch.Tensor):
+            start_id = self._thinking_tokens.start_id
+            for row, ids in zip(rows, input_ids.tolist()):
+                if self._opens_block(ids):
+                    row.opened_by = "prompt"
         if generate:
-            return self._generate_outputs(images, text_inputs, inputs, **inference_kwargs)
+            self._start_replies(images, rows, inputs, start_id, inference_kwargs)
+        else:
+            self._start_scores(rows, inputs, start_id, interest_tokens, inference_kwargs)
+        return self._finish(images, rows, generate, interest_tokens, inference_kwargs)
 
+    def _start_scores(self, rows, inputs, start_id, interest_tokens, inference_kwargs):
+        """Read the answers of the rows without a thinking block.
+
+        ``start_id`` is the token that opens one, when the model has any.
+        """
         probs = self._forward_next_token_probs(inputs, **inference_kwargs)
-        self._check_left_padded(inputs)
-        probs, reasonings, truncated = self._skip_thinking(
-            images, text_inputs, inputs, probs, **inference_kwargs
-        )
-        return self._outputs_from_probs(probs, interest_tokens, reasonings, truncated)
+        if start_id is not None:
+            for row, top in zip(rows, probs.argmax(dim=-1).tolist()):
+                if not row.opened_by and top == start_id:
+                    row.opened_by = "model"
+        ready = [i for i, row in enumerate(rows) if not row.opened_by]
+        if ready:
+            outputs = self._outputs_from_probs(
+                probs if len(ready) == len(rows) else probs[ready], interest_tokens
+            )
+            for i, output in zip(ready, outputs):
+                rows[i].output = output
 
-    def _query_batch_sequential(
-        self,
-        images,
-        prompts,
-        system_prompt=None,
-        generate=False,
-        interest_tokens=None,
-        **inference_kwargs,
-    ):
-        """Correctness fallback for processors that cannot batch inputs."""
-        results = []
-        for prompt in prompts:
-            text_input = self._render_prompt(images, prompt, system_prompt)
-            inputs = self._prepare_inputs(text_input, images if images else None)
+    def _start_replies(self, images, rows, inputs, start_id, inference_kwargs):
+        """Generate the replies of the rows without a thinking block.
 
-            if generate:
-                results.append(
-                    self._generate_outputs(images, [text_input], inputs, **inference_kwargs)[0]
-                )
+        A reply stops at once when it starts with ``start_id``. ``text`` is
+        None when the generated sequences cannot be aligned one-to-one with
+        the prompts (e.g. multi-sequence decoding strategies).
+        """
+        rest = [row for row in rows if not row.opened_by]
+        if not rest:
+            return
+        if len(rest) < len(rows):
+            inputs = self._prepare_rows([row.text for row in rest], images)
+        sequences = self._generate_sequences(inputs, stop_at_first=start_id, **inference_kwargs)
+        if sequences is None:
+            for row in rows:
+                row.output, row.opened_by = VLMOutput(token_probs=None, text=None), None
+            return
+        replies = self._decode_generated_sequences(sequences)
+        for row, sequence, reply in zip(rest, sequences, replies):
+            if start_id is not None and len(sequence) and int(sequence[0]) == start_id:
+                row.opened_by = "model"
             else:
-                probs = self._forward_next_token_probs(inputs, **inference_kwargs)
-                probs, reasonings, truncated = self._skip_thinking(
-                    images, [text_input], inputs, probs, **inference_kwargs
-                )
-                results.append(
-                    self._outputs_from_probs(
-                        probs, interest_tokens, reasonings, truncated
-                    )[0]
-                )
-        return results
+                row.output = VLMOutput(token_probs=None, text=reply)
 
-    def _outputs_from_probs(self, probs, interest_tokens, reasonings, truncated):
+    def _answer_rows(self, images, rows, generate, interest_tokens, inference_kwargs):
+        texts = [row.text for row in rows]
+        if not generate:
+            probs = self._answer_probs_after(images, texts, **inference_kwargs)
+            return self._outputs_from_probs(probs, interest_tokens)
+        sequences = self._generate_sequences(self._prepare_rows(texts, images), **inference_kwargs)
+        replies = (
+            [None] * len(rows)
+            if sequences is None
+            else self._decode_generated_sequences(sequences)
+        )
+        return [VLMOutput(token_probs=None, text=reply) for reply in replies]
+
+    def _outputs_from_probs(self, probs, interest_tokens):
         """Build one VLMOutput per probability row.
 
         With ``interest_tokens``, mass is gathered at precomputed ids and
@@ -378,36 +355,17 @@ class HuggingFaceVLM(VLMBackend):
                     token_probs=token_probs,
                     text=None,
                     argmax_in_interest=argmax_in_interest,
-                    reasoning=reasoning,
-                    thinking_truncated=cut,
                 )
-                for (token_probs, argmax_in_interest), reasoning, cut in zip(
-                    self._gather_interest_probs(probs, interest_tokens),
-                    reasonings,
-                    truncated,
+                for token_probs, argmax_in_interest in self._gather_interest_probs(
+                    probs, interest_tokens
                 )
             ]
         return [
-            VLMOutput(
-                token_probs=token_probs, text=None, reasoning=reasoning,
-                thinking_truncated=cut,
-            )
-            for token_probs, reasoning, cut in zip(
-                self._format_token_probs(probs), reasonings, truncated
-            )
+            VLMOutput(token_probs=token_probs, text=None)
+            for token_probs in self._format_token_probs(probs)
         ]
 
-    def _template_kwargs(self) -> dict:
-        """Chat-template variables: the thinking switch, then the caller's."""
-        return thinking_template_kwargs(
-            self.thinking,
-            self._thinking_tokens,
-            self._thinking_switch,
-            self.chat_template_kwargs,
-        )
-
     def _render_probe(self, template_kwargs: dict) -> str:
-        """Render a fixed conversation with ``template_kwargs``."""
         return self.processor.apply_chat_template(
             self._build_messages([], _PROBE_PROMPT),
             add_generation_prompt=True,
@@ -415,84 +373,9 @@ class HuggingFaceVLM(VLMBackend):
             **template_kwargs,
         )
 
-    def _skip_thinking(self, images, text_inputs, inputs, probs, **inference_kwargs):
-        """Re-score the rows whose answer would come after a thinking block.
-
-        A row thinks when its prompt ends with an opening delimiter or its
-        most likely next token opens one. Returns the probabilities with
-        those rows replaced by the answer distribution after the block
-        (:meth:`_answer_probs_after`), plus one ``reasoning`` and one
-        ``thinking_truncated`` entry per row (None for rows without a block).
-        """
-        reasonings = [None] * probs.shape[0]
-        truncated = [None] * probs.shape[0]
-        tokens = self._thinking_tokens
-        input_ids = inputs.get("input_ids")
-        if tokens is None or not isinstance(input_ids, torch.Tensor):
-            return probs, reasonings, truncated
-
-        argmax_ids = probs.argmax(dim=-1).tolist()
-        decode = partial(self._decode_sequence, skip_special_tokens=False)
-        rows, prompt_open = [], []
-        for row, ids in enumerate(input_ids.tolist()):
-            is_open = tokens.opens_block(ids, decode)
-            if is_open or argmax_ids[row] == tokens.start_id:
-                rows.append(row)
-                prompt_open.append(is_open)
-        if not rows:
-            return probs, reasonings, truncated
-
-        continuations, row_reasonings, row_truncated = self._close_blocks(
-            images, [text_inputs[row] for row in rows], prompt_open, tokens, inference_kwargs
-        )
-        probs[rows] = self._answer_probs_after(
-            images, continuations, **inference_kwargs
-        ).to(device=probs.device, dtype=probs.dtype)
-        for row, reasoning, cut in zip(rows, row_reasonings, row_truncated):
-            reasonings[row], truncated[row] = reasoning, cut
-        return probs, reasonings, truncated
-
-    def _close_blocks(self, images, prompts, prompt_open, tokens, inference_kwargs):
-        """Continue each prompt past a closed thinking block.
-
-        ``prompt_open`` says whether each prompt ends inside the block; the
-        others get the opening delimiter first. With thinking on, the model
-        reasons first (:meth:`_think`); with it off, the block is closed at
-        once. Returns the continuations, the reasoning texts, and whether
-        each reasoning ran out of the budget (None with thinking off).
-        """
-        if self.thinking:
-            # Open the block where the model was about to, so the reasoning
-            # is generated inside it even if generate() starts differently.
-            return self._think(
-                images,
-                [
-                    prompt if is_open else prompt + tokens.start
-                    for prompt, is_open in zip(prompts, prompt_open)
-                ],
-                tokens,
-                inference_kwargs,
-            )
-        return (
-            [
-                prompt + tokens.closing_text(prompt, is_open)
-                for prompt, is_open in zip(prompts, prompt_open)
-            ],
-            [""] * len(prompts),
-            [None] * len(prompts),
-        )
-
-    def _think(self, images, prompts, tokens, inference_kwargs):
-        """Generate each prompt's reasoning, up to ``max_thinking_tokens``.
-
-        Every prompt ends inside an open block. Returns one continuation per
-        prompt (the prompt plus its reasoning, ending with the closing
-        delimiter, which is appended when the budget ran out or the model
-        stopped first), the reasoning texts, and whether each ran out of the
-        budget. A block the budget cut off gets the truncation notice, if
-        any, before its closing delimiter.
-        """
+    def _generate_thinking(self, images, prompts, inference_kwargs):
         inputs = self._prepare_rows(prompts, images)
+        end_id = self._thinking_tokens.end_id
         eos_ids = self._eos_token_ids()
         # An explicit pad id: generate() would otherwise pad finished rows
         # with the first stop id, the closing delimiter.
@@ -501,32 +384,18 @@ class HuggingFaceVLM(VLMBackend):
             **inputs,
             max_new_tokens=self.max_thinking_tokens,
             **_decoding_kwargs(inference_kwargs),
-            eos_token_id=[tokens.end_id, *eos_ids],
+            eos_token_id=[end_id, *eos_ids],
             pad_token_id=pad_id,
         )
-        sequences = self._trim_generated_sequences(output_ids, inputs)
-        stop_ids = {tokens.end_id, *eos_ids, *([pad_id] if pad_id is not None else [])}
-
-        continuations, reasonings, truncated = [], [], []
-        for prompt, sequence in zip(prompts, sequences):
+        stop_ids = {end_id, *eos_ids, *([pad_id] if pad_id is not None else [])}
+        thoughts = []
+        for sequence in self._trim_generated_sequences(output_ids, inputs):
             ids = [int(token_id) for token_id in sequence]
             stop = next((i for i, t in enumerate(ids) if t in stop_ids), len(ids))
-            closed = stop < len(ids) and ids[stop] == tokens.end_id
+            closed = stop < len(ids) and ids[stop] == end_id
             # No stop id at all: the budget ran out mid-block.
-            cut = stop == len(ids)
-            ids = ids[: stop + 1] if closed else ids[:stop]
-            generated = self._decode_sequence(ids, skip_special_tokens=False)
-            if not closed:
-                generated += close_truncated_block(
-                    tokens.end, self.thinking_truncation_notice if cut else None
-                )
-            reasoning_ids, _ = tokens.split(ids, prompt_open=True)
-            continuations.append(prompt + generated)
-            reasonings.append(
-                self._decode_sequence(reasoning_ids or [], skip_special_tokens=True).strip()
-            )
-            truncated.append(cut)
-        return continuations, reasonings, truncated
+            thoughts.append((ids[: stop + 1] if closed else ids[:stop], stop == len(ids)))
+        return thoughts
 
     def _answer_probs_after(self, images, continuations, **inference_kwargs):
         """Next-token probabilities at each continuation's answer position.
@@ -828,97 +697,6 @@ class HuggingFaceVLM(VLMBackend):
 
         return [self.processor.decode(int(token_id)) for token_id in token_ids]
 
-    def _generate_outputs(
-        self, images, text_inputs, inputs, **inference_kwargs
-    ) -> list[VLMOutput]:
-        """Generate text responses for a batch of prompts.
-
-        A query that sets no length gets ``DEFAULT_MAX_REPLY_TOKENS`` new
-        tokens. A reply that would follow a thinking block is generated
-        after it (:meth:`_generate_after_blocks`). Generation errors
-        propagate to the caller. ``text`` is None when the generated
-        sequences cannot be aligned one-to-one with the input prompts (e.g.
-        multi-sequence decoding strategies).
-        """
-        if not any(
-            key in inference_kwargs
-            for key in ("max_new_tokens", "max_length", "generation_config")
-        ):
-            inference_kwargs["max_new_tokens"] = DEFAULT_MAX_REPLY_TOKENS
-        tokens = self._thinking_tokens
-        if tokens is not None and isinstance(inputs.get("input_ids"), torch.Tensor):
-            return self._generate_after_blocks(
-                images, text_inputs, inputs, tokens, **inference_kwargs
-            )
-
-        sequences = self._generate_sequences(inputs, **inference_kwargs)
-        if sequences is None:
-            return [
-                VLMOutput(token_probs=None, text=None)
-                for _ in range(self._infer_batch_size(inputs))
-            ]
-        return [
-            VLMOutput(token_probs=None, text=text)
-            for text in self._decode_generated_sequences(sequences)
-        ]
-
-    def _generate_after_blocks(
-        self, images, text_inputs, inputs, tokens, **inference_kwargs
-    ) -> list[VLMOutput]:
-        """Text replies of a model with thinking blocks.
-
-        A row has a block when its prompt ends by opening one, or when its
-        reply would open one (it stops at that token). The block is closed
-        (:meth:`_close_blocks`: at once, or after the model's reasoning) and
-        the reply generated after it. Other rows keep the reply they
-        generated.
-        """
-        decode = partial(self._decode_sequence, skip_special_tokens=False)
-        texts = list(text_inputs)
-        results: list[VLMOutput | None] = [None] * len(texts)
-        # Row -> whether its prompt opened the block (else its reply did).
-        blocks = {
-            row: True
-            for row, ids in enumerate(inputs["input_ids"].tolist())
-            if tokens.opens_block(ids, decode)
-        }
-        rest = [row for row in range(len(texts)) if row not in blocks]
-        if rest:
-            if len(rest) < len(texts):
-                inputs = self._prepare_rows([texts[row] for row in rest], images)
-            sequences = self._generate_sequences(
-                inputs, stop_at_first=tokens.start_id, **inference_kwargs
-            )
-            if sequences is None:
-                return [VLMOutput(token_probs=None, text=None) for _ in texts]
-            replies = self._decode_generated_sequences(sequences)
-            for row, sequence, reply in zip(rest, sequences, replies):
-                if len(sequence) and int(sequence[0]) == tokens.start_id:
-                    blocks[row] = False
-                else:
-                    results[row] = VLMOutput(token_probs=None, text=reply)
-        if not blocks:
-            return results
-
-        rows = sorted(blocks)
-        continuations, reasonings, truncated = self._close_blocks(
-            images, [texts[row] for row in rows], [blocks[row] for row in rows], tokens,
-            inference_kwargs,
-        )
-        sequences = self._generate_sequences(
-            self._prepare_rows(continuations, images), **inference_kwargs
-        )
-        replies = (
-            [None] * len(rows)
-            if sequences is None
-            else [reply.lstrip() for reply in self._decode_generated_sequences(sequences)]
-        )
-        for row, reply, reasoning, cut in zip(rows, replies, reasonings, truncated):
-            results[row] = VLMOutput(
-                token_probs=None, text=reply, reasoning=reasoning, thinking_truncated=cut
-            )
-        return results
-
     def _generate_sequences(self, inputs, stop_at_first=None, **inference_kwargs):
         """Generated token ids, one sequence per prompt.
 
@@ -943,7 +721,6 @@ class HuggingFaceVLM(VLMBackend):
         )
 
     def _decode_sequence(self, token_ids, skip_special_tokens: bool) -> str:
-        """Decode one token-id sequence into a single string."""
         if not token_ids:
             return ""
         return self.processor.decode(

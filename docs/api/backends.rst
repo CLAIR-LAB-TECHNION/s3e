@@ -54,7 +54,12 @@ cover.
 .. autodata:: s3e.backends.utils.thinking.KNOWN_THINKING_DELIMITERS
    :no-value:
 
-Helpers for backends that handle thinking models (see the developer guide):
+The base class of the backends that run a model themselves, and its helpers (see
+the developer guide):
+
+.. autoclass:: s3e.backends.local.LocalBackend
+
+.. autoclass:: s3e.backends.local.Row
 
 .. autofunction:: s3e.backends.utils.thinking.validate_thinking_options
 

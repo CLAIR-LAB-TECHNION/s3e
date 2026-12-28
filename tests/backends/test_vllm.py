@@ -1289,8 +1289,9 @@ class TestVLLMBackendThinking:
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")
     def test_thinking_on_warns_without_a_way_to_think(self, mock_llm_cls, mock_sp_cls):
-        with pytest.warns(UserWarning, match="no way to turn thinking on"):
+        with pytest.warns(UserWarning, match="no way to turn thinking on") as record:
             self._make_backend(mock_llm_cls, thinking=True)
+        assert record[0].filename == __file__  # the caller's line
 
     @patch("s3e.backends.vllm.SamplingParams")
     @patch("s3e.backends.vllm.LLM")

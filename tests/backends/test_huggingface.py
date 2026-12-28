@@ -1579,13 +1579,14 @@ class TestHuggingFaceVLMThinking:
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
     def test_thinking_on_warns_without_a_way_to_think(self, mock_model_cls, mock_proc_cls):
-        with pytest.warns(UserWarning, match="no way to turn thinking on"):
+        with pytest.warns(UserWarning, match="no way to turn thinking on") as record:
             self._make_vlm(
                 mock_model_cls, mock_proc_cls,
                 prompt_ids=[1, 2],
                 forward_steps=[{4: 1.0}],
                 thinking=True,
             )
+        assert record[0].filename == __file__  # the caller's line
 
     @patch("s3e.backends.huggingface.AutoProcessor")
     @patch("s3e.backends.huggingface._AutoModelClass")
